@@ -39,7 +39,7 @@ const CONFIG = {
   SCHOOL_NAME: 'SDN Jogosari I Pandaan',
   APP_TITLE: 'Simulasi TKA',
   // GANTI 4 NILAI DI BAWAH (atau atur di Vercel Environment Variables dengan prefix VITE_)
-  SUPABASE_URL: env.VITE_SUPABASE_URL || 'https://dcrslhcaqatmxbbuptyv.supabase.co/rest/v1/',
+  SUPABASE_URL: env.VITE_SUPABASE_URL || 'https://dcrslhcaqatmxbbuptyv.supabase.co',
   SUPABASE_ANON_KEY: env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_dFVSCfi2KIbG9N-IP_UDNg_JNLmD3TI',
   SUPABASE_BUCKET: env.VITE_SUPABASE_BUCKET || 'tka-images',
   TEACHER_PASSWORD: env.VITE_TEACHER_PASSWORD || 'guru123',
