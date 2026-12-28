@@ -1,36 +1,31 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 
 /* ============================================================================
- * SIMULASI TKA - SDN JOGOSARI I PANDAAN (SATU KESATUAN UTUH)
+ * SIMULASI TKA - SDN JOGOSARI I PANDAAN (VERSI 2.0 - SATU KESATUAN UTUH)
  * ----------------------------------------------------------------------------
  * File ini siap disalin/diunggah langsung ke: src/App.jsx (Vite + React)
- * Fitur Utama:
- *  1. Halaman Ujian Siswa (Chromebook & HP) - bersih tanpa tautan Portal Guru
- *     & tanpa tampilan Token. Token disampaikan langsung oleh guru.
- *  2. Mode Fokus Jujur (Smart Proctoring): deteksi tab baru, pindah aplikasi,
- *     blur jendela, klik kanan, copy/cut/paste, cooldown anti-duplikat,
- *     opsi 3x/5x Auto-Selesai, Catat Saja, atau Nonaktif.
- *  3. Unggah Gambar Langsung ke Supabase Storage (bucket: tka-images)
- *     dengan kompresi otomatis (JPEG) agar ringan diakses 200+ siswa serentak.
- *     (Tersedia fallback lokal otomatis jika Supabase belum dikonfigurasi.)
- *  4. Tambah/Hapus Pilihan Jawaban Dinamis (2 s.d. 8 opsi: A-H) untuk
- *     Pilihan Ganda (PG) dan PG Kompleks (skor parsial), lengkap dengan
- *     penyesuaian kunci jawaban otomatis saat opsi dihapus.
- *  5. Import Soal CSV Tangguh (RFC 4180): auto-deteksi koma/titik-koma/tab,
- *     hapus BOM Excel, aman terhadap Enter & tanda kutip di dalam sel,
- *     ID unik anti-timpa, pratinjau & laporan baris yang dilewati, + Template CSV.
- *  6. Portal Guru & Admin terpisah (TEACHER_PASSWORD & ADMIN_PASSWORD):
- *     - Rekap Nilai real-time (auto-refresh 10 detik), filter 6A-6D,
- *       mode Per Kelas / Gabungan, statistik, Export Excel (.xls) & CSV (.csv).
- *     - Paket & Bank Soal (CRUD penuh + Import CSV + Unggah Gambar).
- *     - Analisis Butir Soal (CTT): Tingkat Kesukaran (P), Daya Pembeda (D),
- *       dan distribusi pengecoh dinamis (A-H).
- *     - Pengaturan & SQL Setup Supabase + Uji Koneksi.
+ * Pembaruan Utama v2.0 (Zero-Migration — tanpa mengubah skema SQL Supabase):
+ *  1. 4 Tipe Soal Lengkap: Pilihan Ganda (PG, 2–8 opsi), PG Kompleks,
+ *     Benar-Salah (multi pernyataan), dan Menjodohkan (+ pengecoh opsional).
+ *  2. Editor Teks Kaya & Rumus Matematika Offline (Tanpa CDN Eksternal):
+ *     Toolbar Tebal (**), Miring (*), Garis Bawah (__), Pecahan, Pangkat,
+ *     Subskrip, Akar, serta simbol matematika ($...$ dan $$...$$).
+ *  3. Dual-Mode Penskoran: Otomatis (bobot 1) atau Bobot Manual (>= 0.5)
+ *     plus opsi Skor Parsial vs Benar Semua (All-or-Nothing).
+ *  4. Nilai Akhir Langsung Tampil di halaman selesai siswa beserta rincian
+ *     poin, jumlah terjawab, status pengiriman, dan pesan apresiasi.
+ *  5. Tab Pengawasan Langsung (Real-Time) untuk memantau pelanggaran,
+ *     distribusi bentuk pelanggaran, dan log detail per siswa.
+ *  6. Koreksi Nilai Manual di Portal Guru (Rekap Nilai) & Export Excel/CSV
+ *     dilengkapi kolom Poin Diperoleh dan Bentuk Pelanggaran.
+ *  7. Import CSV v2 (mendukung 4 tipe soal, pengecoh, mode_skor, bobot,
+ *     parsial, dan tetap kompatibel penuh dengan CSV v1).
+ *  8. AppErrorBoundary & tombol Lihat/Sembunyikan sandi Login Guru.
  *
  * CARA MEMBUKA PORTAL GURU (tersembunyi dari layar siswa):
  *  - Tambahkan #guru atau ?portal=guru di akhir alamat web
  *  - ATAU tekan Ctrl + Shift + G di keyboard (Chromebook/Laptop)
- *  - ATAU ketuk/klik badge nama sekolah 5 kali cepat (di HP/Tablet)
+ *  - ATAU ketuk/klik badge TKA 5 kali cepat (di HP/Tablet)
  * ========================================================================== */
 
 const env = (typeof import.meta !== 'undefined' && import.meta.env) ? import.meta.env : {};
@@ -67,6 +62,18 @@ const PROCTOR_MODES = [
   { value: 'log_only', label: 'Catat Saja (Tanpa Auto-Selesai)', limit: Infinity },
   { value: 'off', label: 'Nonaktif', limit: Infinity },
 ];
+
+const QUESTION_TYPES = [
+  { value: 'pg', label: 'Pilihan Ganda', short: 'PG', badge: 'bg-sky-100 text-sky-800 border-sky-200' },
+  { value: 'pg_kompleks', label: 'PG Kompleks', short: 'PGK', badge: 'bg-purple-100 text-purple-800 border-purple-200' },
+  { value: 'benar_salah', label: 'Benar - Salah', short: 'B/S', badge: 'bg-amber-100 text-amber-800 border-amber-200' },
+  { value: 'menjodohkan', label: 'Menjodohkan', short: 'Jodoh', badge: 'bg-teal-100 text-teal-800 border-teal-200' },
+];
+
+const getQuestionTypeMeta = (type) =>
+  QUESTION_TYPES.find((t) => t.value === type) || QUESTION_TYPES[0];
+
+const APP_VERSION = 'v2.0';
 
 const SUPABASE_SETUP_SQL = `-- Jalankan skrip ini satu kali di Supabase SQL Editor
 create table if not exists public.tka_packages (
@@ -254,25 +261,85 @@ function validateQuestionOptions({ options, isMultiple, correctAnswer, correctAn
   return '';
 }
 
-function normalizeQuestion(q, idx = 0) {
-  let opts = q?.options;
-  if (typeof opts === 'string') {
+function normalizeProctorLogs(raw) {
+  let list = raw;
+  if (typeof list === 'string') {
     try {
-      opts = JSON.parse(opts);
+      list = JSON.parse(list);
     } catch {
-      opts = [];
+      return list.trim() ? [{ time: '-', iso: '', reason: list.trim() }] : [];
     }
   }
-  if (!Array.isArray(opts)) {
-    // Mendukung jika data lama menyimpan objek { A: '...', B: '...' }
-    if (opts && typeof opts === 'object') {
-      const keys = Object.keys(opts).sort();
-      opts = keys.map((k) => String(opts[k] ?? ''));
-    } else {
-      opts = [];
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((entry) => {
+      if (typeof entry === 'string') {
+        const clean = entry.trim();
+        return clean ? { time: '-', iso: '', reason: clean } : null;
+      }
+      if (entry && typeof entry === 'object') {
+        const reason = String(entry.reason || entry.message || entry.event || 'Pelanggaran terdeteksi').trim();
+        return {
+          time: String(entry.time || '-'),
+          iso: String(entry.iso || ''),
+          reason,
+        };
+      }
+      return null;
+    })
+    .filter(Boolean);
+}
+
+function formatViolationSummaryText(logsRaw) {
+  const logs = normalizeProctorLogs(logsRaw);
+  if (logs.length === 0) return '-';
+  const grouped = logs.reduce((acc, l) => {
+    acc[l.reason] = (acc[l.reason] || 0) + 1;
+    return acc;
+  }, {});
+  return Object.entries(grouped)
+    .map(([r, c]) => `${c}x ${r}`)
+    .join('; ');
+}
+
+function normalizeQuestionType(rawType) {
+  const t = String(rawType || 'pg').trim().toLowerCase();
+  if (t.includes('kompleks') || ['pgk', 'pk', 'mcma'].includes(t) || t.includes('multi')) return 'pg_kompleks';
+  if (t.includes('benar') || ['bs', 'b/s', 'true_false', 'tf'].includes(t)) return 'benar_salah';
+  if (t.includes('jodoh') || t.includes('matching') || t === 'pair') return 'menjodohkan';
+  return 'pg';
+}
+
+function normalizeQuestion(q, idx = 0) {
+  let rawOpts = q?.options;
+  if (typeof rawOpts === 'string') {
+    try {
+      rawOpts = JSON.parse(rawOpts);
+    } catch {
+      rawOpts = [];
     }
   }
-  const cleanOptions = opts.map((o) => (typeof o === 'object' && o !== null ? String(o.text ?? o.label ?? '') : String(o ?? '')));
+
+  // Deteksi format Zero-Migration v2 (__v: 2) yang tersimpan di kolom JSONB options
+  const isV2Wrapper =
+    rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts) && Number(rawOpts.__v) === 2;
+
+  let optsList = [];
+  if (isV2Wrapper) {
+    optsList = Array.isArray(rawOpts.options) ? rawOpts.options : [];
+  } else if (Array.isArray(rawOpts)) {
+    optsList = rawOpts;
+  } else if (rawOpts && typeof rawOpts === 'object') {
+    const keys = Object.keys(rawOpts).sort();
+    optsList = keys.map((k) => String(rawOpts[k] ?? ''));
+  }
+
+  const cleanOptions = optsList.map((o) =>
+    typeof o === 'object' && o !== null ? String(o.text ?? o.label ?? '') : String(o ?? '')
+  );
+
+  const qType = normalizeQuestionType(q?.question_type ?? q?.type ?? (isV2Wrapper ? rawOpts.question_type : 'pg'));
+  const isMultiple = qType === 'pg_kompleks';
 
   let correctArr = q?.correct_answers ?? q?.correctAnswers ?? [];
   if (typeof correctArr === 'string') {
@@ -282,53 +349,204 @@ function normalizeQuestion(q, idx = 0) {
       correctArr = correctArr.split(/[,;|/\s]+/).filter(Boolean);
     }
   }
-  const isMultiple = String(q?.question_type ?? q?.type ?? 'pg').toLowerCase() === 'pg_kompleks';
   const normalizedSingle = String(q?.correct_answer ?? q?.correctAnswer ?? '').trim().toUpperCase();
   const normalizedMultiple = Array.isArray(correctArr)
     ? [...new Set(correctArr.map((k) => String(k || '').trim().toUpperCase()).filter((k) => /^[A-H]$/.test(k)))].sort()
     : [];
 
+  // Statements (Benar - Salah)
+  const rawStatements = isV2Wrapper ? rawOpts.statements : q?.statements;
+  const statements = Array.isArray(rawStatements) && rawStatements.length > 0
+    ? rawStatements.map((s, si) => ({
+        id: String(s?.id || `s${si + 1}`),
+        text: String(s?.text ?? ''),
+        answer: String(s?.answer || 'B').toUpperCase() === 'S' ? 'S' : 'B',
+      }))
+    : [{ id: 's1', text: '', answer: 'B' }];
+
+  // Pairs & Distractors (Menjodohkan)
+  const rawPairs = isV2Wrapper ? rawOpts.pairs : q?.pairs;
+  const pairs = Array.isArray(rawPairs) && rawPairs.length > 0
+    ? rawPairs.map((p, pi) => ({
+        id: String(p?.id || `p${pi + 1}`),
+        left: String(p?.left ?? ''),
+        right: String(p?.right ?? ''),
+      }))
+    : [
+        { id: 'p1', left: '', right: '' },
+        { id: 'p2', left: '', right: '' },
+      ];
+
+  const rawDistractors = isV2Wrapper ? rawOpts.distractors : q?.distractors;
+  const distractors = Array.isArray(rawDistractors)
+    ? rawDistractors.map((d) => String(d ?? ''))
+    : [];
+
+  // Dual-mode penskoran
+  const rawScoreMode = String((isV2Wrapper ? rawOpts.score_mode : q?.score_mode) || 'auto').toLowerCase();
+  const scoreMode = rawScoreMode === 'manual' ? 'manual' : 'auto';
+  const rawMaxScore = safeNum(isV2Wrapper ? rawOpts.max_score : q?.max_score, 1);
+  const maxScore = scoreMode === 'manual' ? Math.max(0.5, rawMaxScore) : 1;
+  const rawPartial = isV2Wrapper ? rawOpts.partial_scoring : q?.partial_scoring;
+  const partialScoring = rawPartial === false ? false : true;
+
   return {
     id: String(q?.id || makeUniqueQuestionId(idx)),
     package_id: String(q?.package_id || ''),
     order_index: safeNum(q?.order_index, idx),
-    question_type: isMultiple ? 'pg_kompleks' : 'pg',
+    question_type: qType,
     passage: String(q?.passage || ''),
     passage_image: String(q?.passage_image || ''),
     question_text: String(q?.question_text || q?.question || ''),
     question_image: String(q?.question_image || q?.image_url || ''),
     options: cleanOptions.length >= 2 ? cleanOptions : ['', '', '', ''],
-    correct_answer: normalizedSingle,
-    correct_answers: normalizedMultiple.length > 0 ? normalizedMultiple : (isMultiple && normalizedSingle ? [normalizedSingle] : []),
+    statements,
+    pairs,
+    distractors,
+    correct_answer: isMultiple ? '' : (qType === 'pg' ? normalizedSingle : ''),
+    correct_answers: isMultiple
+      ? (normalizedMultiple.length > 0 ? normalizedMultiple : (normalizedSingle ? [normalizedSingle] : []))
+      : [],
     explanation: String(q?.explanation || ''),
+    score_mode: scoreMode,
+    max_score: maxScore,
+    partial_scoring: partialScoring,
   };
+}
+
+function serializeQuestionForDb(question, fallbackOrderIndex = 0) {
+  const clean = normalizeQuestion(question, fallbackOrderIndex);
+  const isPG = clean.question_type === 'pg' || clean.question_type === 'pg_kompleks';
+  const optionsWrapper = {
+    __v: 2,
+    question_type: clean.question_type,
+    options: isPG ? clean.options : [],
+    statements: clean.question_type === 'benar_salah' ? clean.statements : [],
+    pairs: clean.question_type === 'menjodohkan' ? clean.pairs : [],
+    distractors: clean.question_type === 'menjodohkan' ? clean.distractors.filter((d) => String(d).trim() !== '') : [],
+    score_mode: clean.score_mode,
+    max_score: clean.score_mode === 'manual' ? Math.max(0.5, safeNum(clean.max_score, 1)) : 1,
+    partial_scoring: clean.partial_scoring !== false,
+  };
+
+  return {
+    id: clean.id,
+    package_id: clean.package_id,
+    order_index: safeNum(clean.order_index, fallbackOrderIndex),
+    question_type: clean.question_type,
+    passage: clean.passage,
+    passage_image: clean.passage_image,
+    question_text: clean.question_text,
+    question_image: clean.question_image,
+    options: optionsWrapper,
+    correct_answer: clean.question_type === 'pg' ? clean.correct_answer : '',
+    correct_answers: clean.question_type === 'pg_kompleks' ? clean.correct_answers : [],
+    explanation: clean.explanation,
+  };
+}
+
+function getQuestionMaxWeight(question) {
+  return question?.score_mode === 'manual' ? Math.max(0.5, safeNum(question?.max_score, 1)) : 1;
 }
 
 function getProctorConfig(mode) {
   return PROCTOR_MODES.find((m) => m.value === mode) || PROCTOR_MODES[0];
 }
 
+function isAnswerFilled(question, studentSelection) {
+  if (!question) return false;
+  const qType = question.question_type;
+  if (qType === 'pg') {
+    const val = Array.isArray(studentSelection) ? studentSelection[0] : studentSelection;
+    return Boolean(val && String(val).trim() !== '');
+  }
+  if (qType === 'pg_kompleks') {
+    return Array.isArray(studentSelection) && studentSelection.length > 0;
+  }
+  if (qType === 'benar_salah') {
+    const stmts = Array.isArray(question.statements) ? question.statements : [];
+    if (stmts.length === 0 || !studentSelection || typeof studentSelection !== 'object') return false;
+    return stmts.every((s) => studentSelection[s.id] === 'B' || studentSelection[s.id] === 'S');
+  }
+  if (qType === 'menjodohkan') {
+    const pairs = Array.isArray(question.pairs) ? question.pairs : [];
+    if (pairs.length === 0 || !studentSelection || typeof studentSelection !== 'object') return false;
+    return pairs.every((p) => String(studentSelection[p.id] || '').trim() !== '');
+  }
+  return false;
+}
+
+function isAnswerPartiallyFilled(question, studentSelection) {
+  if (!question || isAnswerFilled(question, studentSelection)) return false;
+  if (!studentSelection || typeof studentSelection !== 'object') return false;
+  if (question.question_type === 'benar_salah') {
+    return (question.statements || []).some((s) => studentSelection[s.id] === 'B' || studentSelection[s.id] === 'S');
+  }
+  if (question.question_type === 'menjodohkan') {
+    return (question.pairs || []).some((p) => String(studentSelection[p.id] || '').trim() !== '');
+  }
+  return false;
+}
+
 function computeQuestionScoreRatio(question, studentSelection) {
-  const isMultiple = question.question_type === 'pg_kompleks';
-  if (!isMultiple) {
+  const qType = question?.question_type || 'pg';
+  const allowPartial = question?.partial_scoring !== false;
+
+  if (qType === 'pg') {
     const selected = Array.isArray(studentSelection) ? String(studentSelection[0] || '') : String(studentSelection || '');
     return selected.toUpperCase() === String(question.correct_answer || '').toUpperCase() && selected !== '' ? 1 : 0;
   }
-  const keys = new Set((question.correct_answers || []).map((k) => String(k).toUpperCase()));
-  if (keys.size === 0) return 0;
-  const chosenArr = Array.isArray(studentSelection)
-    ? studentSelection
-    : studentSelection
-      ? [studentSelection]
-      : [];
-  const chosen = new Set(chosenArr.map((k) => String(k).toUpperCase()));
-  let right = 0;
-  let wrong = 0;
-  chosen.forEach((k) => {
-    if (keys.has(k)) right += 1;
-    else wrong += 1;
-  });
-  return Math.max(0, (right - wrong) / keys.size);
+
+  if (qType === 'pg_kompleks') {
+    const keys = new Set((question.correct_answers || []).map((k) => String(k).toUpperCase()));
+    if (keys.size === 0) return 0;
+    const chosenArr = Array.isArray(studentSelection)
+      ? studentSelection
+      : studentSelection
+        ? [studentSelection]
+        : [];
+    const chosen = new Set(chosenArr.map((k) => String(k).toUpperCase()));
+    let right = 0;
+    let wrong = 0;
+    chosen.forEach((k) => {
+      if (keys.has(k)) right += 1;
+      else wrong += 1;
+    });
+    if (!allowPartial) {
+      return right === keys.size && wrong === 0 ? 1 : 0;
+    }
+    return Math.max(0, (right - wrong) / keys.size);
+  }
+
+  if (qType === 'benar_salah') {
+    const stmts = Array.isArray(question.statements) ? question.statements : [];
+    if (stmts.length === 0) return 0;
+    const map = studentSelection && typeof studentSelection === 'object' ? studentSelection : {};
+    let right = 0;
+    stmts.forEach((s) => {
+      if (String(map[s.id] || '').toUpperCase() === String(s.answer || '').toUpperCase()) {
+        right += 1;
+      }
+    });
+    if (!allowPartial) return right === stmts.length ? 1 : 0;
+    return right / stmts.length;
+  }
+
+  if (qType === 'menjodohkan') {
+    const pairs = Array.isArray(question.pairs) ? question.pairs : [];
+    if (pairs.length === 0) return 0;
+    const map = studentSelection && typeof studentSelection === 'object' ? studentSelection : {};
+    let right = 0;
+    pairs.forEach((p) => {
+      const picked = String(map[p.id] || '').trim();
+      const target = String(p.right || '').trim();
+      if (picked !== '' && picked === target) right += 1;
+    });
+    if (!allowPartial) return right === pairs.length ? 1 : 0;
+    return right / pairs.length;
+  }
+
+  return 0;
 }
 
 /* ============================================================================
@@ -404,7 +622,17 @@ const db = {
     return Array.isArray(rows) ? rows : [];
   },
   async upsertPackage(pkg) {
-    const payload = { ...pkg, updated_at: new Date().toISOString() };
+    const payload = {
+      id: String(pkg.id),
+      title: String(pkg.title || '').trim(),
+      subject: String(pkg.subject || ''),
+      duration_minutes: Math.max(5, safeNum(pkg.duration_minutes, 60)),
+      token: String(pkg.token || '').trim().toUpperCase().replace(/\s+/g, ''),
+      proctor_mode: String(pkg.proctor_mode || 'strict_3'),
+      is_active: pkg.is_active !== false,
+      shuffle_questions: Boolean(pkg.shuffle_questions),
+      updated_at: new Date().toISOString(),
+    };
     if (!isSupabaseConfigured()) {
       const list = readLocal(STORAGE_KEYS.packages, []);
       const idx = list.findIndex((p) => p.id === payload.id);
@@ -440,20 +668,7 @@ const db = {
   },
   async upsertQuestion(question) {
     const clean = normalizeQuestion(question);
-    const payload = {
-      id: clean.id,
-      package_id: clean.package_id,
-      order_index: safeNum(clean.order_index, 0),
-      question_type: clean.question_type,
-      passage: clean.passage,
-      passage_image: clean.passage_image,
-      question_text: clean.question_text,
-      question_image: clean.question_image,
-      options: clean.options,
-      correct_answer: clean.question_type === 'pg_kompleks' ? '' : clean.correct_answer,
-      correct_answers: clean.question_type === 'pg_kompleks' ? clean.correct_answers : [],
-      explanation: clean.explanation,
-    };
+    const payload = serializeQuestionForDb(clean, clean.order_index);
     if (!isSupabaseConfigured()) {
       const list = readLocal(STORAGE_KEYS.questions, []);
       const idx = list.findIndex((q) => q.id === payload.id);
@@ -470,23 +685,7 @@ const db = {
     return clean;
   },
   async insertQuestionsBatch(questions, replacePackageId = null) {
-    const normalized = questions.map((q, i) => {
-      const c = normalizeQuestion(q, i);
-      return {
-        id: c.id,
-        package_id: c.package_id,
-        order_index: safeNum(c.order_index, i),
-        question_type: c.question_type,
-        passage: c.passage,
-        passage_image: c.passage_image,
-        question_text: c.question_text,
-        question_image: c.question_image,
-        options: c.options,
-        correct_answer: c.question_type === 'pg_kompleks' ? '' : c.correct_answer,
-        correct_answers: c.question_type === 'pg_kompleks' ? c.correct_answers : [],
-        explanation: c.explanation,
-      };
-    });
+    const normalized = questions.map((q, i) => serializeQuestionForDb(q, i));
     if (!isSupabaseConfigured()) {
       let list = readLocal(STORAGE_KEYS.questions, []);
       if (replacePackageId) list = list.filter((q) => q.package_id !== replacePackageId);
@@ -546,6 +745,22 @@ const db = {
       return;
     }
     await sbRequest(`${CONFIG.TABLES.results}?id=eq.${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  async updateResultScore(id, newScore, newStatus = 'Koreksi Manual') {
+    const score = Math.max(0, Math.min(100, Number(safeNum(newScore, 0).toFixed(2))));
+    if (!isSupabaseConfigured()) {
+      const list = readLocal(STORAGE_KEYS.results, []).map((r) =>
+        r.id === id ? { ...r, score, score_status: newStatus } : r
+      );
+      writeLocal(STORAGE_KEYS.results, list);
+      return { id, score, score_status: newStatus };
+    }
+    const rows = await sbRequest(`${CONFIG.TABLES.results}?id=eq.${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: { score, score_status: newStatus },
+    });
+    return Array.isArray(rows) && rows[0] ? rows[0] : { id, score, score_status: newStatus };
   },
   async clearResultsByPackage(packageId) {
     if (!isSupabaseConfigured()) {
@@ -767,6 +982,10 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
   const idxQuestionImg = findCol(['gambar', 'gambar_soal', 'image', 'image_url', 'url_gambar', 'question_image']);
   const idxType = findCol(['tipe', 'type', 'jenis', 'jenis_soal', 'question_type']);
   const idxKey = findCol(['kunci', 'kunci_jawaban', 'jawaban', 'answer', 'correct', 'correct_answer', 'kunci_benar']);
+  const idxDistractors = findCol(['pengecoh', 'distractor', 'distractors']);
+  const idxScoreMode = findCol(['mode_skor', 'score_mode', 'mode_bobot']);
+  const idxWeight = findCol(['bobot', 'max_score', 'skor_maks', 'poin']);
+  const idxPartial = findCol(['parsial', 'partial', 'partial_scoring', 'skor_parsial']);
   const idxExp = findCol(['pembahasan', 'penjelasan', 'explanation']);
 
   const optionIndices = [];
@@ -781,14 +1000,13 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
     if (col !== -1) optionIndices.push({ index: i, col });
   }
 
-  if (idxQuestion === -1 || optionIndices.length < 2 || idxKey === -1) {
+  if (idxQuestion === -1 || optionIndices.length < 2) {
     return {
       questions: [],
       skipped: [
         {
           rowNum: 1,
-          reason:
-            'Header wajib tidak ditemukan. Pastikan terdapat kolom: pertanyaan (atau soal), opsi_a, opsi_b, ..., dan kunci.',
+          reason: 'Header wajib tidak ditemukan. Minimal harus ada kolom: pertanyaan, opsi_a, opsi_b, ...',
         },
       ],
     };
@@ -808,59 +1026,127 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
       continue;
     }
 
-    const rawType = getCell(idxType).toLowerCase();
-    const isMultiple =
-      rawType.includes('kompleks') ||
-      rawType === 'pgk' ||
-      rawType.includes('multi') ||
-      rawType.includes('check') ||
-      rawType === 'pk';
+    const qType = normalizeQuestionType(getCell(idxType));
+    const rawScoreMode = getCell(idxScoreMode).toLowerCase();
+    const rawWeight = getCell(idxWeight).replace(',', '.');
+    const scoreMode =
+      rawScoreMode === 'manual' || (rawWeight !== '' && safeNum(rawWeight, 1) !== 1) ? 'manual' : 'auto';
+    const maxScore = scoreMode === 'manual' ? Math.max(0.5, safeNum(rawWeight, 1)) : 1;
 
-    // Ambil semua opsi yang tersedia dan hapus trailing opsi kosong agar jumlah opsi dinamis akurat
+    const rawPartial = getCell(idxPartial).toLowerCase();
+    const partialScoring = !['tidak', 'no', 'false', '0', 'semua', 'exact', 'all'].includes(rawPartial);
+
     const rawOpts = optionIndices.map((o) => getCell(o.col));
-    while (rawOpts.length > 0 && rawOpts[rawOpts.length - 1] === '') {
-      rawOpts.pop();
+    while (rawOpts.length > 0 && rawOpts[rawOpts.length - 1] === '') rawOpts.pop();
+
+    const baseObj = {
+      id: makeUniqueQuestionId(r),
+      package_id: packageId,
+      order_index: startOrderIndex + questions.length,
+      question_type: qType,
+      passage: getCell(idxPassage),
+      passage_image: getCell(idxPassageImg),
+      question_text: qText,
+      question_image: getCell(idxQuestionImg),
+      options: ['', '', '', ''],
+      statements: [{ id: 's1', text: '', answer: 'B' }],
+      pairs: [
+        { id: 'p1', left: '', right: '' },
+        { id: 'p2', left: '', right: '' },
+      ],
+      distractors: [],
+      correct_answer: '',
+      correct_answers: [],
+      explanation: getCell(idxExp),
+      score_mode: scoreMode,
+      max_score: maxScore,
+      partial_scoring: partialScoring,
+    };
+
+    if (qType === 'benar_salah') {
+      const stmtTexts = rawOpts.filter((o) => o !== '');
+      if (stmtTexts.length === 0) {
+        skipped.push({ rowNum, reason: 'Soal Benar-Salah memerlukan minimal 1 pernyataan di kolom opsi_a..opsi_h.' });
+        continue;
+      }
+      const keyTokens = getCell(idxKey)
+        .toUpperCase()
+        .split(/[,;|/\s]+/)
+        .filter(Boolean)
+        .map((t) =>
+          ['B', 'BENAR', 'T', 'TRUE', '1', 'YA'].includes(t)
+            ? 'B'
+            : ['S', 'SALAH', 'F', 'FALSE', '0', 'TIDAK'].includes(t)
+              ? 'S'
+              : ''
+        );
+      if (keyTokens.length < stmtTexts.length || keyTokens.slice(0, stmtTexts.length).some((k) => !k)) {
+        skipped.push({ rowNum, reason: `Kunci B/S harus berisi ${stmtTexts.length} nilai (contoh: B,S,S).` });
+        continue;
+      }
+      baseObj.statements = stmtTexts.map((text, idx) => ({
+        id: `s${idx + 1}`,
+        text,
+        answer: keyTokens[idx],
+      }));
+      questions.push(baseObj);
+      continue;
     }
-    const cleanOpts = rawOpts.map((o) => o);
-    if (cleanOpts.length < 2) {
+
+    if (qType === 'menjodohkan') {
+      const pairItems = rawOpts
+        .filter((o) => o !== '')
+        .map((cell, idx) => {
+          const sep = cell.includes('=>') ? '=>' : cell.includes('->') ? '->' : cell.includes('::') ? '::' : null;
+          if (!sep) return null;
+          const [left, ...rest] = cell.split(sep);
+          const right = rest.join(sep).trim();
+          if (!left.trim() || !right) return null;
+          return { id: `p${idx + 1}`, left: left.trim(), right };
+        })
+        .filter(Boolean);
+      if (pairItems.length < 2) {
+        skipped.push({ rowNum, reason: 'Soal Menjodohkan memerlukan minimal 2 pasangan dengan format "Kiri => Kanan".' });
+        continue;
+      }
+      baseObj.pairs = pairItems;
+      baseObj.distractors = getCell(idxDistractors)
+        .split(/[;|]/)
+        .map((d) => d.trim())
+        .filter(Boolean);
+      questions.push(baseObj);
+      continue;
+    }
+
+    // PG & PG Kompleks
+    const isMultiple = qType === 'pg_kompleks';
+    if (rawOpts.length < 2) {
       skipped.push({ rowNum, reason: 'Kurang dari 2 pilihan jawaban terisi.' });
       continue;
     }
-    const gapIdx = cleanOpts.findIndex((o) => o === '');
+    const gapIdx = rawOpts.findIndex((o) => o === '');
     if (gapIdx !== -1) {
       skipped.push({ rowNum, reason: `Pilihan ${toOptionLabel(gapIdx)} kosong di tengah urutan pilihan.` });
       continue;
     }
-
     const rawKey = getCell(idxKey);
     const parsedKeys = parseAnswerKeyList(rawKey, isMultiple);
     if (parsedKeys.length === 0) {
       skipped.push({ rowNum, reason: `Kunci jawaban "${rawKey || '(kosong)'}" tidak valid.` });
       continue;
     }
-    const invalidKey = parsedKeys.find((k) => toOptionIndex(k) >= cleanOpts.length);
+    const invalidKey = parsedKeys.find((k) => toOptionIndex(k) >= rawOpts.length);
     if (invalidKey) {
       skipped.push({
         rowNum,
-        reason: `Kunci "${invalidKey}" tidak tersedia (soal ini hanya memiliki pilihan A–${toOptionLabel(cleanOpts.length - 1)}).`,
+        reason: `Kunci "${invalidKey}" tidak tersedia (hanya ada opsi A–${toOptionLabel(rawOpts.length - 1)}).`,
       });
       continue;
     }
-
-    questions.push({
-      id: makeUniqueQuestionId(r),
-      package_id: packageId,
-      order_index: startOrderIndex + questions.length,
-      question_type: isMultiple ? 'pg_kompleks' : 'pg',
-      passage: getCell(idxPassage),
-      passage_image: getCell(idxPassageImg),
-      question_text: qText,
-      question_image: getCell(idxQuestionImg),
-      options: cleanOpts,
-      correct_answer: isMultiple ? '' : parsedKeys[0],
-      correct_answers: isMultiple ? parsedKeys : [],
-      explanation: getCell(idxExp),
-    });
+    baseObj.options = rawOpts;
+    baseObj.correct_answer = isMultiple ? '' : parsedKeys[0];
+    baseObj.correct_answers = isMultiple ? parsedKeys : [];
+    questions.push(baseObj);
   }
 
   return { questions, skipped };
@@ -887,11 +1173,17 @@ function csvCell(val) {
 }
 
 function downloadTemplateCSV() {
-  const header = ['tipe', 'wacana', 'pertanyaan', 'opsi_a', 'opsi_b', 'opsi_c', 'opsi_d', 'opsi_e', 'kunci', 'pembahasan'];
+  const header = [
+    'tipe', 'wacana', 'pertanyaan',
+    'opsi_a', 'opsi_b', 'opsi_c', 'opsi_d', 'opsi_e',
+    'pengecoh', 'kunci', 'mode_skor', 'bobot', 'parsial', 'pembahasan',
+  ];
   const sampleRows = [
-    ['pg', 'Rina rajin membaca buku setiap pagi sebelum berangkat sekolah.', 'Kebiasaan baik yang dilakukan Rina pada teks adalah ...', 'Bermain gim', 'Membaca buku', 'Menonton TV', 'Tidur pagi', '', 'B', 'Tertulis pada kalimat pertama.'],
-    ['pg', '', 'Ibu membeli 3 kg apel. Jika 1 kg berisi 6 buah apel, berapa total buah apel ibu?', '12 buah', '15 buah', '18 buah', '21 buah', '24 buah', 'C', '3 × 6 = 18 buah apel.'],
-    ['pg_kompleks', 'Air sangat penting bagi kehidupan makhluk hidup.', 'Pilih DUA manfaat air bersih bagi tubuh manusia!', 'Membantu pencernaan', 'Menjaga suhu tubuh', 'Membuat tulang rapuh', 'Menyebabkan sakit perut', '', 'A,B', 'Air bersih membantu pencernaan dan menjaga suhu tubuh.'],
+    ['pg', 'Rina rajin membaca buku setiap pagi sebelum berangkat sekolah.\nBuku favoritnya adalah cerita rakyat Nusantara.', 'Kebiasaan baik yang dilakukan Rina pada teks adalah ...', 'Bermain gim', 'Membaca buku', 'Menonton TV', 'Tidur pagi', '', '', 'B', 'otomatis', '1', 'ya', 'Tertulis pada kalimat pertama wacana.'],
+    ['pg', '', 'Hasil dari $\\frac{3}{4} + \\frac{1}{2}$ adalah ...', '$\\frac{4}{6}$', '$\\frac{5}{4}$', '$1$', '$\\frac{3}{8}$', '', '', 'B', 'otomatis', '1', 'ya', 'Samakan penyebut menjadi 4: 3/4 + 2/4 = 5/4.'],
+    ['pg_kompleks', 'Air bersih sangat penting bagi kehidupan makhluk hidup.', 'Pilih **DUA** manfaat air bersih bagi tubuh manusia!', 'Membantu pencernaan', 'Menjaga suhu tubuh', 'Membuat tulang rapuh', 'Menyebabkan sakit perut', '', '', 'A,B', 'manual', '2', 'ya', 'Air bersih membantu pencernaan dan menjaga suhu tubuh.'],
+    ['benar_salah', 'Perhatikan sifat-sifat bangun datar berikut.', 'Tentukan **Benar** atau **Salah** untuk setiap pernyataan!', 'Persegi memiliki 4 sisi sama panjang', 'Segitiga memiliki 4 buah sudut', 'Lingkaran memiliki 3 sisi lengkung', '', '', '', 'B,S,S', 'manual', '3', 'ya', 'B = Benar, S = Salah.'],
+    ['menjodohkan', 'Jodohkan operasi hitung berikut dengan hasilnya!', 'Pasangkan soal di sebelah kiri dengan nilai yang tepat!', '$\\frac{1}{2} + \\frac{1}{2}$ => 1', '$2^{3}$ => 8', '$\\sqrt{16}$ => 4', '', '', '6;10', '', 'manual', '3', 'tidak', 'Format pasangan memakai tanda => dan pengecoh dipisah titik koma (;).'],
   ];
   const csv = '\uFEFF' + [header, ...sampleRows].map((r) => r.map(csvCell).join(',')).join('\r\n');
   downloadFile('template_soal_tka.csv', csv, 'text/csv;charset=utf-8;');
@@ -903,15 +1195,9 @@ function downloadTemplateCSV() {
 
 function exportResultsCSV(rows, filename = 'rekap_nilai_tka.csv') {
   const header = [
-    'No',
-    'Nama Siswa',
-    'Kelas',
-    'Tanggal Lahir',
-    'Waktu Selesai',
-    'Nilai Akhir',
-    'Pelanggaran Tab',
-    'Status Pengawasan',
-    'Status Nilai',
+    'No', 'Nama Siswa', 'Kelas', 'Tanggal Lahir', 'Waktu Selesai',
+    'Poin Diperoleh', 'Nilai Akhir', 'Pelanggaran Tab', 'Bentuk Pelanggaran',
+    'Status Pengawasan', 'Status Nilai',
   ];
   const lines = rows.map((r, idx) =>
     [
@@ -920,8 +1206,10 @@ function exportResultsCSV(rows, filename = 'rekap_nilai_tka.csv') {
       r.student_class,
       r.birth_date || '-',
       formatDateTimeID(r.submitted_at),
+      safeNum(r.correct_count, 0).toFixed(2),
       safeNum(r.score, 0).toFixed(2),
       safeNum(r.violation_count, 0),
+      formatViolationSummaryText(r.proctor_logs),
       r.proctor_status || 'Aman',
       r.score_status || 'Terkirim',
     ]
@@ -942,8 +1230,10 @@ function exportResultsExcel(rows, title, filename = 'rekap_nilai_tka.xls') {
         <td style="text-align:center;">${escapeHtml(r.student_class)}</td>
         <td style="text-align:center;">${escapeHtml(r.birth_date || '-')}</td>
         <td style="text-align:center;">${escapeHtml(formatDateTimeID(r.submitted_at))}</td>
+        <td style="text-align:right;">${safeNum(r.correct_count, 0).toFixed(2)}</td>
         <td style="text-align:right;">${safeNum(r.score, 0).toFixed(2)}</td>
         <td style="text-align:center;">${safeNum(r.violation_count, 0)}</td>
+        <td>${escapeHtml(formatViolationSummaryText(r.proctor_logs))}</td>
         <td style="text-align:center;">${escapeHtml(r.proctor_status || 'Aman')}</td>
         <td style="text-align:center;">${escapeHtml(r.score_status || 'Terkirim')}</td>
       </tr>`
@@ -963,8 +1253,10 @@ function exportResultsExcel(rows, title, filename = 'rekap_nilai_tka.xls') {
             <th>Kelas</th>
             <th>Tanggal Lahir</th>
             <th>Waktu Selesai</th>
+            <th>Poin Diperoleh</th>
             <th>Nilai Akhir</th>
             <th>Pelanggaran Tab</th>
+            <th>Bentuk Pelanggaran</th>
             <th>Status Pengawasan</th>
             <th>Status Nilai</th>
           </tr>
@@ -974,6 +1266,878 @@ function exportResultsExcel(rows, title, filename = 'rekap_nilai_tka.xls') {
     </body>
   </html>`;
   downloadFile(filename, '\uFEFF' + html, 'application/vnd.ms-excel;charset=utf-8;');
+}
+
+/* ============================================================================
+ * MODUL v2: ERROR BOUNDARY, RICH TEXT + RUMUS MATEMATIKA OFFLINE (NO CDN)
+ * ========================================================================== */
+
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || 'Terjadi kesalahan pada tampilan aplikasi.' };
+  }
+  componentDidCatch(error, info) {
+    console.error('AppErrorBoundary menangkap error:', error, info);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-red-200 bg-white p-6 text-center shadow-lg space-y-3">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-red-100 text-red-700 font-bold text-xl">
+              !
+            </div>
+            <h1 className="text-lg font-bold text-slate-900">Terjadi Kendala Teknis</h1>
+            <p className="text-xs text-slate-600 leading-relaxed">{this.state.message}</p>
+            <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700"
+              >
+                Muat Ulang Halaman
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ hasError: false, message: '' });
+                  window.location.hash = '';
+                }}
+                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Kembali ke Awal
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const LATEX_SYMBOLS = {
+  times: '×',
+  div: '÷',
+  pm: '±',
+  mp: '∓',
+  cdot: '·',
+  neq: '≠',
+  ne: '≠',
+  leq: '≤',
+  le: '≤',
+  geq: '≥',
+  ge: '≥',
+  approx: '≈',
+  equiv: '≡',
+  pi: 'π',
+  alpha: 'α',
+  beta: 'β',
+  gamma: 'γ',
+  theta: 'θ',
+  deg: '°',
+  circ: '°',
+  infty: '∞',
+  angle: '∠',
+  triangle: '△',
+  perp: '⊥',
+  parallel: '∥',
+  rightarrow: '→',
+  to: '→',
+  Rightarrow: '⇒',
+  leftarrow: '←',
+  leftrightarrow: '↔',
+  in: '∈',
+  notin: '∉',
+  subset: '⊂',
+  cup: '∪',
+  cap: '∩',
+  emptyset: '∅',
+  forall: '∀',
+  exists: '∃',
+  because: '∵',
+  therefore: '∴',
+  ldots: '…',
+  dots: '…',
+  quad: '  ',
+  qquad: '    ',
+};
+
+function readDelimited(str, startIdx, openCh, closeCh) {
+  if (str[startIdx] !== openCh) return null;
+  let depth = 0;
+  for (let i = startIdx; i < str.length; i++) {
+    if (str[i] === openCh) depth += 1;
+    else if (str[i] === closeCh) {
+      depth -= 1;
+      if (depth === 0) {
+        return { content: str.slice(startIdx + 1, i), nextIdx: i + 1 };
+      }
+    }
+  }
+  return { content: str.slice(startIdx + 1), nextIdx: str.length };
+}
+
+function parseMathNodes(tex, keyPrefix = 'm') {
+  const input = String(tex || '');
+  const nodes = [];
+  let i = 0;
+  let k = 0;
+
+  while (i < input.length) {
+    const ch = input[i];
+
+    if (ch === '\\') {
+      const rest = input.slice(i + 1);
+      // Escaped single symbols
+      if (/^[%,; !{}]/.test(rest)) {
+        const sym = rest[0];
+        nodes.push(<span key={`${keyPrefix}_${k++}`}>{sym === ',' || sym === ';' || sym === '!' ? '\u2009' : sym}</span>);
+        i += 2;
+        continue;
+      }
+      const cmdMatch = rest.match(/^[a-zA-Z]+/);
+      if (!cmdMatch) {
+        nodes.push(<span key={`${keyPrefix}_${k++}`}>\\</span>);
+        i += 1;
+        continue;
+      }
+      const cmd = cmdMatch[0];
+      let nextIdx = i + 1 + cmd.length;
+      while (nextIdx < input.length && input[nextIdx] === ' ') nextIdx += 1;
+
+      if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac') {
+        const g1 = readDelimited(input, nextIdx, '{', '}');
+        if (g1) {
+          let afterG1 = g1.nextIdx;
+          while (afterG1 < input.length && input[afterG1] === ' ') afterG1 += 1;
+          const g2 = readDelimited(input, afterG1, '{', '}');
+          if (g2) {
+            nodes.push(
+              <span
+                key={`${keyPrefix}_${k++}`}
+                className="inline-flex flex-col items-center align-middle mx-0.5 leading-tight text-[0.9em]"
+              >
+                <span className="border-b border-current px-1 pb-0.5">
+                  {parseMathNodes(g1.content, `${keyPrefix}_fn${k}`)}
+                </span>
+                <span className="px-1 pt-0.5">
+                  {parseMathNodes(g2.content, `${keyPrefix}_fd${k}`)}
+                </span>
+              </span>
+            );
+            i = g2.nextIdx;
+            continue;
+          }
+        }
+      }
+
+      if (cmd === 'sqrt') {
+        let rootIdx = null;
+        if (input[nextIdx] === '[') {
+          const opt = readDelimited(input, nextIdx, '[', ']');
+          if (opt) {
+            rootIdx = opt.content;
+            nextIdx = opt.nextIdx;
+            while (nextIdx < input.length && input[nextIdx] === ' ') nextIdx += 1;
+          }
+        }
+        const body = readDelimited(input, nextIdx, '{', '}');
+        if (body) {
+          nodes.push(
+            <span key={`${keyPrefix}_${k++}`} className="inline-flex items-baseline mx-0.5">
+              {rootIdx && <sup className="text-[0.65em] -mr-0.5">{parseMathNodes(rootIdx, `${keyPrefix}_ri${k}`)}</sup>}
+              <span className="text-[1.05em] leading-none">√</span>
+              <span className="border-t border-current px-0.5 leading-tight">
+                {parseMathNodes(body.content, `${keyPrefix}_rb${k}`)}
+              </span>
+            </span>
+          );
+          i = body.nextIdx;
+          continue;
+        }
+      }
+
+      if (cmd === 'text' || cmd === 'mathrm') {
+        const g = readDelimited(input, nextIdx, '{', '}');
+        if (g) {
+          nodes.push(<span key={`${keyPrefix}_${k++}`} className="not-italic font-sans">{g.content}</span>);
+          i = g.nextIdx;
+          continue;
+        }
+      }
+
+      if (LATEX_SYMBOLS[cmd] !== undefined) {
+        nodes.push(<span key={`${keyPrefix}_${k++}`} className="mx-0.5 not-italic">{LATEX_SYMBOLS[cmd]}</span>);
+        i = i + 1 + cmd.length;
+        continue;
+      }
+
+      nodes.push(<span key={`${keyPrefix}_${k++}`}>{cmd}</span>);
+      i = i + 1 + cmd.length;
+      continue;
+    }
+
+    if (ch === '^' || ch === '_') {
+      const isSup = ch === '^';
+      let nextIdx = i + 1;
+      let content = '';
+      if (input[nextIdx] === '{') {
+        const g = readDelimited(input, nextIdx, '{', '}');
+        content = g ? g.content : '';
+        nextIdx = g ? g.nextIdx : nextIdx + 1;
+      } else if (input[nextIdx] === '\\') {
+        const cm = input.slice(nextIdx + 1).match(/^[a-zA-Z]+/);
+        if (cm) {
+          content = '\\' + cm[0];
+          nextIdx += 1 + cm[0].length;
+        }
+      } else if (nextIdx < input.length) {
+        content = input[nextIdx];
+        nextIdx += 1;
+      }
+      nodes.push(
+        isSup ? (
+          <sup key={`${keyPrefix}_${k++}`} className="text-[0.72em] leading-none">
+            {parseMathNodes(content, `${keyPrefix}_sup${k}`)}
+          </sup>
+        ) : (
+          <sub key={`${keyPrefix}_${k++}`} className="text-[0.72em] leading-none">
+            {parseMathNodes(content, `${keyPrefix}_sub${k}`)}
+          </sub>
+        )
+      );
+      i = nextIdx;
+      continue;
+    }
+
+    if (ch === '{') {
+      const g = readDelimited(input, i, '{', '}');
+      if (g) {
+        nodes.push(<span key={`${keyPrefix}_${k++}`}>{parseMathNodes(g.content, `${keyPrefix}_g${k}`)}</span>);
+        i = g.nextIdx;
+        continue;
+      }
+    }
+
+    // Karakter biasa
+    let buf = '';
+    while (i < input.length && !'\\^_{}'.includes(input[i])) {
+      buf += input[i];
+      i += 1;
+    }
+    nodes.push(<span key={`${keyPrefix}_${k++}`}>{buf}</span>);
+  }
+
+  return nodes;
+}
+
+function parseRichInline(text, keyPrefix = 'r') {
+  const input = String(text ?? '');
+  const tokens = [];
+  let cursor = 0;
+  let k = 0;
+
+  const pattern = /(\$\$[\s\S]+?\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$|\*\*[^*\n]+?\*\*|__[^_\n]+?__|\*(?!\s)[^*\n]+?(?<!\s)\*)/g;
+  let match;
+  while ((match = pattern.exec(input)) !== null) {
+    if (match.index > cursor) {
+      tokens.push(
+        <React.Fragment key={`${keyPrefix}_t${k++}`}>
+          {input.slice(cursor, match.index)}
+        </React.Fragment>
+      );
+    }
+    const raw = match[0];
+    if (raw.startsWith('$$') && raw.endsWith('$$')) {
+      tokens.push(
+        <span
+          key={`${keyPrefix}_bm${k++}`}
+          className="block my-2 text-center font-serif text-[1.08em] text-slate-900 overflow-x-auto"
+        >
+          {parseMathNodes(raw.slice(2, -2).trim(), `${keyPrefix}_bm${k}`)}
+        </span>
+      );
+    } else if (raw.startsWith('$') && raw.endsWith('$')) {
+      tokens.push(
+        <span
+          key={`${keyPrefix}_im${k++}`}
+          className="inline-flex items-center font-serif px-0.5 text-slate-900"
+        >
+          {parseMathNodes(raw.slice(1, -1).trim(), `${keyPrefix}_im${k}`)}
+        </span>
+      );
+    } else if (raw.startsWith('**') && raw.endsWith('**')) {
+      tokens.push(
+        <strong key={`${keyPrefix}_b${k++}`} className="font-bold text-slate-950">
+          {parseRichInline(raw.slice(2, -2), `${keyPrefix}_bi${k}`)}
+        </strong>
+      );
+    } else if (raw.startsWith('__') && raw.endsWith('__')) {
+      tokens.push(
+        <span key={`${keyPrefix}_u${k++}`} className="underline decoration-2 underline-offset-2">
+          {parseRichInline(raw.slice(2, -2), `${keyPrefix}_ui${k}`)}
+        </span>
+      );
+    } else if (raw.startsWith('*') && raw.endsWith('*')) {
+      tokens.push(
+        <em key={`${keyPrefix}_i${k++}`} className="italic">
+          {parseRichInline(raw.slice(1, -1), `${keyPrefix}_ii${k}`)}
+        </em>
+      );
+    }
+    cursor = match.index + raw.length;
+  }
+
+  if (cursor < input.length) {
+    tokens.push(<React.Fragment key={`${keyPrefix}_end`}>{input.slice(cursor)}</React.Fragment>);
+  }
+  return tokens;
+}
+
+function RichText({ text, className = '' }) {
+  const safe = String(text ?? '');
+  if (!safe) return null;
+  const lines = safe.split('\n');
+  return (
+    <span className={`break-words ${className}`}>
+      {lines.map((line, i) => (
+        <React.Fragment key={i}>
+          {parseRichInline(line, `ln${i}`)}
+          {i < lines.length - 1 && <br />}
+        </React.Fragment>
+      ))}
+    </span>
+  );
+}
+
+function stripRichFormatting(text) {
+  let out = String(text ?? '');
+  out = out.replace(/\\frac\{([^}]*)\}\{([^}]*)\}/g, '$1/$2');
+  out = out.replace(/\\sqrt\[([^\]]*)\]\{([^}]*)\}/g, '($1√$2)');
+  out = out.replace(/\\sqrt\{([^}]*)\}/g, '√$1');
+  Object.entries(LATEX_SYMBOLS).forEach(([cmd, sym]) => {
+    out = out.replace(new RegExp(`\\\\${cmd}\\b`, 'g'), sym);
+  });
+  return out
+    .replace(/\$\$|\$/g, '')
+    .replace(/\*\*|__/g, '')
+    .replace(/\*(?!\s)([^*\n]+?)(?<!\s)\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function RichFormattingToolbar({ targetLabel, onWrap, onInsert }) {
+  const quickSymbols = ['×', '÷', '±', '≤', '≥', '≠', '°', 'π', '√', '≈', '→'];
+  return (
+    <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-2.5 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <span className="font-bold text-indigo-900">Toolbar Teks Kaya & Rumus Matematika (Offline)</span>
+        <span className="text-indigo-700">
+          Target aktif: <strong>{targetLabel || 'klik salah satu kolom teks'}</strong>
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onWrap('**', '**', 'teks tebal')} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-extrabold hover:bg-slate-100" title="Tebal">B</button>
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onWrap('*', '*', 'teks miring')} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs italic hover:bg-slate-100" title="Miring">I</button>
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onWrap('__', '__', 'teks bergaris')} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs underline hover:bg-slate-100" title="Garis Bawah">U</button>
+        <span className="mx-1 border-r border-indigo-200" />
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onInsert('$\\frac{a}{b}$')} className="rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100">Pecahan a/b</button>
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onInsert('$x^{2}$')} className="rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100">Pangkat x²</button>
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onInsert('$x_{1}$')} className="rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100">Subskrip x₁</button>
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onInsert('$\\sqrt{16}$')} className="rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100">Akar √x</button>
+        <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onInsert('$\\sqrt[3]{27}$')} className="rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100">Akar ∛x</button>
+        <span className="mx-1 border-r border-indigo-200" />
+        {quickSymbols.map((sym) => (
+          <button
+            key={sym}
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onInsert(sym)}
+            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+          >
+            {sym}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ScoreSettingsPanel({ form, setForm }) {
+  const showPartialOption = form.question_type !== 'pg';
+  return (
+    <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5">
+      <p className="text-xs font-bold text-indigo-900">Pengaturan Bobot & Aturan Penskoran</p>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div>
+          <label className="block text-[11px] font-semibold text-slate-700 mb-1">Mode Bobot</label>
+          <select
+            value={form.score_mode || 'auto'}
+            onChange={(e) =>
+              setForm((prev) => ({
+                ...prev,
+                score_mode: e.target.value,
+                max_score: e.target.value === 'manual' ? Math.max(0.5, safeNum(prev.max_score, 2)) : 1,
+              }))
+            }
+            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+          >
+            <option value="auto">Otomatis (Bobot 1)</option>
+            <option value="manual">Manual (Bobot Kustom)</option>
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-semibold text-slate-700 mb-1">Nilai Maksimal Soal</label>
+          <input
+            type="number"
+            min="0.5"
+            step="0.5"
+            disabled={form.score_mode !== 'manual'}
+            value={form.score_mode === 'manual' ? form.max_score : 1}
+            onChange={(e) => setForm((prev) => ({ ...prev, max_score: safeNum(e.target.value, 1) }))}
+            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-100 disabled:text-slate-400"
+          />
+        </div>
+
+        {showPartialOption ? (
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">Aturan Jawaban Kompleks</label>
+            <select
+              value={form.partial_scoring !== false ? 'partial' : 'exact'}
+              onChange={(e) => setForm((prev) => ({ ...prev, partial_scoring: e.target.value === 'partial' }))}
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            >
+              <option value="partial">Skor Parsial (Sebagian Benar)</option>
+              <option value="exact">Benar Semua (All-or-Nothing)</option>
+            </select>
+          </div>
+        ) : (
+          <div className="flex items-end pb-1 text-[11px] text-slate-500">
+            Nilai akhir otomatis dikonversi ke skala 0–100 sesuai bobot tiap soal.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TrueFalseEditor({ statements = [], onChange, onFocusField = null }) {
+  const safeList = Array.isArray(statements) && statements.length > 0 ? statements : [{ id: 's1', text: '', answer: 'B' }];
+
+  const updateRow = (idx, patch) => {
+    onChange(safeList.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
+  };
+
+  const addRow = () => {
+    if (safeList.length >= 10) return;
+    onChange([...safeList, { id: `s${Date.now()}_${safeList.length}`, text: '', answer: 'B' }]);
+  };
+
+  const removeRow = (idx) => {
+    if (safeList.length <= 1) return;
+    onChange(safeList.filter((_, i) => i !== idx));
+  };
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <label className="block text-sm font-semibold text-slate-700">
+            Pernyataan Benar - Salah ({safeList.length}/10)
+          </label>
+          <p className="text-xs text-slate-500">Tulis tiap pernyataan lalu tentukan kunci Benar (B) atau Salah (S).</p>
+        </div>
+        <button
+          type="button"
+          onClick={addRow}
+          disabled={safeList.length >= 10}
+          className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+        >
+          + Tambah Pernyataan
+        </button>
+      </div>
+
+      <div className="space-y-2">
+        {safeList.map((s, idx) => (
+          <div key={s.id} className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+            <span className="text-xs font-bold text-slate-500 w-6 shrink-0">{idx + 1}.</span>
+            <input
+              type="text"
+              value={s.text}
+              onFocus={(e) =>
+                onFocusField &&
+                onFocusField(
+                  `Pernyataan #${idx + 1}`,
+                  e.target,
+                  () => safeList[idx]?.text ?? '',
+                  (v) => updateRow(idx, { text: v })
+                )
+              }
+              onChange={(e) => updateRow(idx, { text: e.target.value })}
+              placeholder={`Tulis pernyataan ke-${idx + 1}`}
+              className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+            />
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => updateRow(idx, { answer: 'B' })}
+                className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold ${
+                  s.answer === 'B' ? 'border-emerald-600 bg-emerald-600 text-white' : 'border-slate-300 bg-white text-slate-600'
+                }`}
+              >
+                Benar
+              </button>
+              <button
+                type="button"
+                onClick={() => updateRow(idx, { answer: 'S' })}
+                className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold ${
+                  s.answer === 'S' ? 'border-rose-600 bg-rose-600 text-white' : 'border-slate-300 bg-white text-slate-600'
+                }`}
+              >
+                Salah
+              </button>
+              <button
+                type="button"
+                disabled={safeList.length <= 1}
+                onClick={() => removeRow(idx)}
+                className="rounded-lg border border-red-200 bg-white px-2 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
+              >
+                Hapus
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function MatchingEditor({ pairs = [], distractors = [], onChange, onFocusField = null }) {
+  const safePairs = Array.isArray(pairs) && pairs.length >= 2
+    ? pairs
+    : [
+        { id: 'p1', left: '', right: '' },
+        { id: 'p2', left: '', right: '' },
+      ];
+  const safeDistractors = Array.isArray(distractors) ? distractors : [];
+
+  const updatePair = (idx, patch) => {
+    const nextPairs = safePairs.map((p, i) => (i === idx ? { ...p, ...patch } : p));
+    onChange({ pairs: nextPairs, distractors: safeDistractors });
+  };
+
+  const addPair = () => {
+    if (safePairs.length >= 10) return;
+    onChange({
+      pairs: [...safePairs, { id: `p${Date.now()}_${safePairs.length}`, left: '', right: '' }],
+      distractors: safeDistractors,
+    });
+  };
+
+  const removePair = (idx) => {
+    if (safePairs.length <= 2) return;
+    onChange({ pairs: safePairs.filter((_, i) => i !== idx), distractors: safeDistractors });
+  };
+
+  const addDistractor = () => {
+    if (safeDistractors.length >= 6) return;
+    onChange({ pairs: safePairs, distractors: [...safeDistractors, ''] });
+  };
+
+  const updateDistractor = (idx, val) => {
+    onChange({
+      pairs: safePairs,
+      distractors: safeDistractors.map((d, i) => (i === idx ? val : d)),
+    });
+  };
+
+  const removeDistractor = (idx) => {
+    onChange({
+      pairs: safePairs,
+      distractors: safeDistractors.filter((_, i) => i !== idx),
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <label className="block text-sm font-semibold text-slate-700">
+              Pasangan Menjodohkan ({safePairs.length}/10)
+            </label>
+            <p className="text-xs text-slate-500">Isi pasangan benar (Kiri → Kanan). Di layar siswa, sisi kanan akan diacak otomatis.</p>
+          </div>
+          <button
+            type="button"
+            onClick={addPair}
+            disabled={safePairs.length >= 10}
+            className="rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
+          >
+            + Tambah Pasangan
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          {safePairs.map((p, idx) => (
+            <div key={p.id} className="grid grid-cols-1 sm:grid-cols-[24px_1fr_20px_1fr_auto] items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+              <span className="text-xs font-bold text-slate-500">{idx + 1}.</span>
+              <input
+                type="text"
+                value={p.left}
+                onFocus={(e) =>
+                  onFocusField &&
+                  onFocusField(
+                    `Kiri #${idx + 1}`,
+                    e.target,
+                    () => safePairs[idx]?.left ?? '',
+                    (v) => updatePair(idx, { left: v })
+                  )
+                }
+                onChange={(e) => updatePair(idx, { left: e.target.value })}
+                placeholder={`Premis kiri ${idx + 1}`}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+              />
+              <span className="hidden sm:inline text-center text-slate-400 font-bold">→</span>
+              <input
+                type="text"
+                value={p.right}
+                onFocus={(e) =>
+                  onFocusField &&
+                  onFocusField(
+                    `Kanan #${idx + 1}`,
+                    e.target,
+                    () => safePairs[idx]?.right ?? '',
+                    (v) => updatePair(idx, { right: v })
+                  )
+                }
+                onChange={(e) => updatePair(idx, { right: e.target.value })}
+                placeholder={`Pasangan kanan ${idx + 1}`}
+                className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-sm"
+              />
+              <button
+                type="button"
+                disabled={safePairs.length <= 2}
+                onClick={() => removePair(idx)}
+                className="rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
+              >
+                Hapus
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/50 p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-bold text-slate-700">Pengecoh Sisi Kanan (Opsional, {safeDistractors.length}/6)</span>
+          <button
+            type="button"
+            onClick={addDistractor}
+            disabled={safeDistractors.length >= 6}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            + Tambah Pengecoh
+          </button>
+        </div>
+        {safeDistractors.map((d, idx) => (
+          <div key={idx} className="flex items-center gap-2">
+            <input
+              type="text"
+              value={d}
+              onFocus={(e) =>
+                onFocusField &&
+                onFocusField(
+                  `Pengecoh #${idx + 1}`,
+                  e.target,
+                  () => safeDistractors[idx] ?? '',
+                  (v) => updateDistractor(idx, v)
+                )
+              }
+              onChange={(e) => updateDistractor(idx, e.target.value)}
+              placeholder={`Tulis pilihan pengecoh ${idx + 1}`}
+              className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+            />
+            <button
+              type="button"
+              onClick={() => removeDistractor(idx)}
+              className="rounded-lg border border-red-200 bg-white px-2 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
+            >
+              Hapus
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function deterministicShuffle(items, seedStr) {
+  let seed = 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    seed = (seed * 31 + seedStr.charCodeAt(i)) >>> 0;
+  }
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const j = seed % (i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function MatchingStudentWidget({ question, value, onChange }) {
+  const [selectedLeftId, setSelectedLeftId] = useState(null);
+  const currentMap = value && typeof value === 'object' ? value : {};
+  const pairs = Array.isArray(question.pairs) ? question.pairs : [];
+
+  const rightChoices = useMemo(() => {
+    const raw = [
+      ...pairs.map((p) => String(p.right || '').trim()).filter(Boolean),
+      ...(Array.isArray(question.distractors) ? question.distractors.map((d) => String(d || '').trim()).filter(Boolean) : []),
+    ];
+    const unique = [...new Set(raw)];
+    return deterministicShuffle(unique, String(question.id || 'q'));
+  }, [pairs, question.distractors, question.id]);
+
+  const handleAssign = (leftId, rightText) => {
+    const next = { ...currentMap };
+    if (!rightText) {
+      delete next[leftId];
+    } else {
+      // Satu nilai kanan dipindahkan jika sebelumnya dipakai baris lain (jika jumlah opsi cukup/unik)
+      Object.keys(next).forEach((k) => {
+        if (k !== leftId && next[k] === rightText) delete next[k];
+      });
+      next[leftId] = rightText;
+    }
+    onChange(next);
+    setSelectedLeftId(null);
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-xl bg-teal-50 border border-teal-200 px-3 py-2 text-xs text-teal-900">
+        Cara menjawab: pilih pasangan lewat menu dropdown di tiap baris, <strong>atau</strong> ketuk kotak sebelah kiri lalu ketuk pilihan jawaban di kanan.
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {/* Kolom Kiri */}
+        <div className="space-y-2.5">
+          <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Daftar Pernyataan (Kiri)</p>
+          {pairs.map((p, idx) => {
+            const isActive = selectedLeftId === p.id;
+            const chosen = currentMap[p.id] || '';
+            return (
+              <div
+                key={p.id}
+                onClick={() => setSelectedLeftId(isActive ? null : p.id)}
+                className={`cursor-pointer rounded-xl border p-3 space-y-2 transition ${
+                  isActive
+                    ? 'border-blue-600 bg-blue-50 ring-1 ring-blue-600'
+                    : chosen
+                      ? 'border-teal-400 bg-teal-50/50'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="text-sm font-medium text-slate-900 leading-relaxed">
+                    <span className="mr-1.5 inline-flex h-5 w-5 items-center justify-center rounded bg-slate-800 text-[11px] font-bold text-white">
+                      {idx + 1}
+                    </span>
+                    <RichText text={p.left} />
+                  </div>
+                  {chosen && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleAssign(p.id, '');
+                      }}
+                      className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-red-600 hover:bg-red-50"
+                    >
+                      Hapus
+                    </button>
+                  )}
+                </div>
+
+                <select
+                  value={chosen}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={(e) => handleAssign(p.id, e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+                >
+                  <option value="">-- Pilih pasangan kanan --</option>
+                  {rightChoices.map((rc, rci) => (
+                    <option key={rci} value={rc}>
+                      {stripRichFormatting(rc)}
+                    </option>
+                  ))}
+                </select>
+
+                {chosen && (
+                  <p className="text-xs font-semibold text-teal-800">
+                    Pasangan: <RichText text={chosen} />
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Kolom Kanan (Pilihan Tap-to-Pair) */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Pilihan Pasangan (Kanan)</p>
+            {Object.keys(currentMap).length > 0 && (
+              <button
+                type="button"
+                onClick={() => onChange({})}
+                className="text-[11px] font-semibold text-red-600 hover:underline"
+              >
+                Ulangi Semua
+              </button>
+            )}
+          </div>
+          <div className="space-y-2">
+            {rightChoices.map((rc, idx) => {
+              const matchedPairIndex = pairs.findIndex((p) => currentMap[p.id] === rc);
+              const isUsed = matchedPairIndex !== -1;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => {
+                    if (selectedLeftId) handleAssign(selectedLeftId, rc);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl border p-3 text-left text-sm transition ${
+                    selectedLeftId
+                      ? 'border-blue-400 bg-white hover:bg-blue-50 cursor-pointer shadow-sm'
+                      : isUsed
+                        ? 'border-teal-300 bg-teal-50/70 text-teal-900'
+                        : 'border-slate-200 bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  <span><RichText text={rc} /></span>
+                  {isUsed && (
+                    <span className="shrink-0 rounded-full bg-teal-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                      #{matchedPairIndex + 1}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /* ============================================================================
@@ -1064,6 +2228,7 @@ function OptionsEditor({
   onChange,
   minOptions = 2,
   maxOptions = 8,
+  onFocusField = null,
 }) {
   const [warning, setWarning] = useState('');
   const safeOptions = Array.isArray(options) ? options : [];
@@ -1166,6 +2331,15 @@ function OptionsEditor({
               <input
                 type="text"
                 value={opt}
+                onFocus={(e) =>
+                  onFocusField &&
+                  onFocusField(
+                    `Pilihan ${label}`,
+                    e.target,
+                    () => safeOptions[idx] ?? '',
+                    (v) => handleTextChange(idx, v)
+                  )
+                }
                 onChange={(e) => handleTextChange(idx, e.target.value)}
                 placeholder={`Tulis teks pilihan ${label}`}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
@@ -1197,7 +2371,7 @@ function OptionsEditor({
  * KOMPONEN UTAMA APP
  * ========================================================================== */
 
-export default function App() {
+function AppInner() {
   const [route, setRoute] = useState(() => {
     const hash = (window.location.hash || '').toLowerCase();
     const search = new URLSearchParams(window.location.search || '');
@@ -1343,6 +2517,14 @@ export default function App() {
         setRoute('student_exam');
       }}
     />
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <AppInner />
+    </AppErrorBoundary>
   );
 }
 
@@ -1553,12 +2735,15 @@ function StudentExamView({ session, onFinish }) {
       const finalLogs = violationsRef.current;
       const totalQ = questions.length;
       let earned = 0;
+      let maxPoints = 0;
 
       questions.forEach((q) => {
-        earned += computeQuestionScoreRatio(q, finalAnswers[q.id]);
+        const w = getQuestionMaxWeight(q);
+        maxPoints += w;
+        earned += computeQuestionScoreRatio(q, finalAnswers[q.id]) * w;
       });
 
-      const rawScore = totalQ > 0 ? (earned / totalQ) * 100 : 0;
+      const rawScore = maxPoints > 0 ? (earned / maxPoints) * 100 : 0;
       const finalScore = Number.isFinite(rawScore) ? Number(rawScore.toFixed(2)) : 0;
       const vCount = finalLogs.length;
 
@@ -1602,10 +2787,10 @@ function StudentExamView({ session, onFinish }) {
         studentClass,
         packageTitle: pkg.title,
         totalQuestions: totalQ,
-        answeredCount: Object.keys(finalAnswers).filter((k) => {
-          const v = finalAnswers[k];
-          return Array.isArray(v) ? v.length > 0 : Boolean(v);
-        }).length,
+        answeredCount: questions.filter((q) => isAnswerFilled(q, finalAnswers[q.id])).length,
+        finalScore,
+        earnedPoints: Number(earned.toFixed(2)),
+        maxPoints: Number(maxPoints.toFixed(2)),
         violationCount: vCount,
         scoreStatus,
         submittedAt: resultPayload.submitted_at,
@@ -1715,12 +2900,20 @@ function StudentExamView({ session, onFinish }) {
   }, [finishExam, proctorCfg.limit, proctorCfg.value]);
 
   const currentQ = questions[currentIndex];
+  const qMeta = getQuestionTypeMeta(currentQ.question_type);
   const isMultiple = currentQ.question_type === 'pg_kompleks';
+  const isTrueFalse = currentQ.question_type === 'benar_salah';
+  const isMatching = currentQ.question_type === 'menjodohkan';
   const currentAnswer = answers[currentQ.id];
 
   const isAnswered = (qId) => {
-    const val = answers[qId];
-    return Array.isArray(val) ? val.length > 0 : Boolean(val);
+    const qObj = questions.find((q) => q.id === qId);
+    return qObj ? isAnswerFilled(qObj, answers[qId]) : false;
+  };
+
+  const isPartial = (qId) => {
+    const qObj = questions.find((q) => q.id === qId);
+    return qObj ? isAnswerPartiallyFilled(qObj, answers[qId]) : false;
   };
 
   const answeredCount = questions.filter((q) => isAnswered(q.id)).length;
@@ -1782,8 +2975,8 @@ function StudentExamView({ session, onFinish }) {
                 {currentIndex + 1}
               </span>
               <span className="text-sm font-semibold text-slate-600">dari {questions.length} soal</span>
-              <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${isMultiple ? 'bg-purple-100 text-purple-800' : 'bg-sky-100 text-sky-800'}`}>
-                {isMultiple ? 'PG Kompleks (Pilih >1)' : 'Pilihan Ganda'}
+              <span className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${qMeta.badge}`}>
+                {isMultiple ? 'PG Kompleks (Pilih >1)' : qMeta.label}
               </span>
             </div>
             <button
@@ -1811,7 +3004,9 @@ function StudentExamView({ session, onFinish }) {
                 />
               )}
               {currentQ.passage && (
-                <p className="whitespace-pre-line text-sm leading-relaxed text-slate-800">{currentQ.passage}</p>
+                <div className="text-sm leading-relaxed text-slate-800">
+                  <RichText text={currentQ.passage} />
+                </div>
               )}
             </div>
           )}
@@ -1828,43 +3023,120 @@ function StudentExamView({ session, onFinish }) {
           )}
 
           {/* Pertanyaan */}
-          <p className="mb-5 whitespace-pre-line text-base font-medium leading-relaxed text-slate-900">
-            {currentQ.question_text}
-          </p>
+          <div className="mb-5 text-base font-medium leading-relaxed text-slate-900">
+            <RichText text={currentQ.question_text} />
+          </div>
 
-          {/* Pilihan Jawaban Dinamis (A-H) */}
+          {/* Area Jawaban Dinamis: 4 Tipe Soal */}
           <div className="space-y-2.5 flex-1">
-            {currentQ.options.map((optText, idx) => {
-              const label = toOptionLabel(idx);
-              const selected = isMultiple
-                ? Array.isArray(currentAnswer) && currentAnswer.includes(label)
-                : currentAnswer === label;
-              return (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => (isMultiple ? toggleMultiple(label) : selectSingle(label))}
-                  className={`flex w-full items-start gap-3 rounded-xl border p-3.5 text-left transition ${
-                    selected
-                      ? 'border-blue-600 bg-blue-50 ring-1 ring-blue-600'
-                      : 'border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50'
-                  }`}
-                >
-                  <span
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center border text-xs font-bold ${
-                      isMultiple ? 'rounded-md' : 'rounded-full'
-                    } ${
+            {(currentQ.question_type === 'pg' || isMultiple) &&
+              currentQ.options.map((optText, idx) => {
+                const label = toOptionLabel(idx);
+                const selected = isMultiple
+                  ? Array.isArray(currentAnswer) && currentAnswer.includes(label)
+                  : currentAnswer === label;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => (isMultiple ? toggleMultiple(label) : selectSingle(label))}
+                    className={`flex w-full items-start gap-3 rounded-xl border p-3.5 text-left transition ${
                       selected
-                        ? 'border-blue-600 bg-blue-600 text-white'
-                        : 'border-slate-300 bg-white text-slate-700'
+                        ? 'border-blue-600 bg-blue-50 ring-1 ring-blue-600'
+                        : 'border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50'
                     }`}
                   >
-                    {label}
-                  </span>
-                  <span className="pt-0.5 text-sm leading-relaxed text-slate-800 whitespace-pre-line">{optText}</span>
-                </button>
+                    <span
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center border text-xs font-bold ${
+                        isMultiple ? 'rounded-md' : 'rounded-full'
+                      } ${
+                        selected
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-300 bg-white text-slate-700'
+                      }`}
+                    >
+                      {label}
+                    </span>
+                    <span className="pt-0.5 text-sm leading-relaxed text-slate-800">
+                      <RichText text={optText} />
+                    </span>
+                  </button>
+                );
+              })}
+
+            {isTrueFalse && (() => {
+              const tfMap = currentAnswer && typeof currentAnswer === 'object' ? currentAnswer : {};
+              const stmts = Array.isArray(currentQ.statements) ? currentQ.statements : [];
+              const done = stmts.filter((s) => tfMap[s.id] === 'B' || tfMap[s.id] === 'S').length;
+              return (
+                <div className="space-y-2.5">
+                  <p className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs font-medium text-amber-900">
+                    Pilih <strong>Benar</strong> atau <strong>Salah</strong> untuk setiap pernyataan ({done}/{stmts.length} terisi).
+                  </p>
+                  {stmts.map((s, idx) => {
+                    const picked = tfMap[s.id] || '';
+                    return (
+                      <div
+                        key={s.id}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5"
+                      >
+                        <div className="text-sm leading-relaxed text-slate-800">
+                          <strong className="mr-1.5 text-slate-500">{idx + 1}.</strong>
+                          <RichText text={s.text} />
+                        </div>
+                        <div className="flex shrink-0 gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAnswers((prev) => ({
+                                ...prev,
+                                [currentQ.id]: { ...(prev[currentQ.id] || {}), [s.id]: 'B' },
+                              }))
+                            }
+                            className={`rounded-xl border px-4 py-2 text-xs font-bold transition ${
+                              picked === 'B'
+                                ? 'border-emerald-600 bg-emerald-600 text-white'
+                                : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-emerald-50'
+                            }`}
+                          >
+                            Benar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAnswers((prev) => ({
+                                ...prev,
+                                [currentQ.id]: { ...(prev[currentQ.id] || {}), [s.id]: 'S' },
+                              }))
+                            }
+                            className={`rounded-xl border px-4 py-2 text-xs font-bold transition ${
+                              picked === 'S'
+                                ? 'border-rose-600 bg-rose-600 text-white'
+                                : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-rose-50'
+                            }`}
+                          >
+                            Salah
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               );
-            })}
+            })()}
+
+            {isMatching && (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-slate-500">
+                  Pasangan terhubung: {Object.keys(currentAnswer && typeof currentAnswer === 'object' ? currentAnswer : {}).length} / {(currentQ.pairs || []).length}
+                </p>
+                <MatchingStudentWidget
+                  question={currentQ}
+                  value={currentAnswer}
+                  onChange={(nextMap) => setAnswers((prev) => ({ ...prev, [currentQ.id]: nextMap }))}
+                />
+              </div>
+            )}
           </div>
 
           {/* Navigasi Sebelumnya / Selanjutnya / Selesai */}
@@ -1910,10 +3182,12 @@ function StudentExamView({ session, onFinish }) {
             {questions.map((q, idx) => {
               const isCurr = idx === currentIndex;
               const isAns = isAnswered(q.id);
+              const isPart = isPartial(q.id);
               const isFlg = Boolean(flagged[q.id]);
               let cls = 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50';
               if (isFlg) cls = 'border-amber-400 bg-amber-100 text-amber-900';
               else if (isAns) cls = 'border-emerald-600 bg-emerald-600 text-white';
+              else if (isPart) cls = 'border-sky-400 bg-sky-100 text-sky-900';
               if (isCurr) cls += ' ring-2 ring-blue-600 ring-offset-1';
               return (
                 <button
@@ -1931,7 +3205,8 @@ function StudentExamView({ session, onFinish }) {
             })}
           </div>
           <div className="mt-4 space-y-1 text-[11px] text-slate-500">
-            <p><span className="inline-block h-2.5 w-2.5 rounded bg-emerald-600 mr-1.5" />Sudah dijawab</p>
+            <p><span className="inline-block h-2.5 w-2.5 rounded bg-emerald-600 mr-1.5" />Lengkap dijawab</p>
+            <p><span className="inline-block h-2.5 w-2.5 rounded bg-sky-200 border border-sky-400 mr-1.5" />Sebagian terisi</p>
             <p><span className="inline-block h-2.5 w-2.5 rounded bg-amber-200 border border-amber-400 mr-1.5" />Ragu-ragu</p>
             <p><span className="inline-block h-2.5 w-2.5 rounded bg-white border border-slate-300 mr-1.5" />Belum dijawab</p>
           </div>
@@ -2014,6 +3289,20 @@ function StudentExamView({ session, onFinish }) {
  * ========================================================================== */
 
 function StudentDoneView({ summary, onBack }) {
+  const scoreVal = safeNum(summary.finalScore, 0);
+  const badgeTone =
+    scoreVal >= 85
+      ? 'from-emerald-600 to-teal-500'
+      : scoreVal >= 70
+        ? 'from-blue-600 to-sky-500'
+        : 'from-amber-600 to-orange-500';
+  const noteMsg =
+    scoreVal >= 85
+      ? 'Hebat! Pertahankan semangat belajarmu.'
+      : scoreVal >= 70
+        ? 'Bagus! Terus berlatih agar hasilmu semakin maksimal.'
+        : 'Terima kasih sudah berusaha! Terus semangat belajar dan berlatih ya.';
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-emerald-50 via-white to-sky-50 flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-2xl border border-emerald-200 bg-white p-6 text-center shadow-xl space-y-4">
@@ -2021,13 +3310,30 @@ function StudentDoneView({ summary, onBack }) {
           ✓
         </div>
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Jawaban Berhasil Tersimpan!</h1>
+          <h1 className="text-xl font-bold text-slate-900">Ujian Selesai & Tersimpan!</h1>
           <p className="text-sm text-slate-600 mt-1">{summary.packageTitle}</p>
         </div>
+
+        {/* Kartu Nilai Akhir Langsung Tampil */}
+        <div className={`rounded-2xl bg-gradient-to-r ${badgeTone} px-5 py-4 text-white shadow-md`}>
+          <p className="text-xs font-semibold uppercase tracking-wider opacity-90">Nilai Akhir Kamu</p>
+          <p className="mt-1 text-5xl font-extrabold tracking-tight">{scoreVal.toFixed(2)}</p>
+          {Number.isFinite(summary.maxPoints) && summary.maxPoints > 0 && (
+            <p className="mt-1 text-xs opacity-90">
+              Poin: <strong>{safeNum(summary.earnedPoints, 0).toFixed(2)}</strong> / {safeNum(summary.maxPoints, 0).toFixed(2)}
+            </p>
+          )}
+        </div>
+
+        <p className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700">
+          {noteMsg}
+        </p>
+
         <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 text-left text-sm space-y-1.5">
           <div className="flex justify-between"><span className="text-slate-500">Nama</span><span className="font-semibold text-slate-800">{summary.studentName}</span></div>
           <div className="flex justify-between"><span className="text-slate-500">Kelas</span><span className="font-semibold text-slate-800">{summary.studentClass}</span></div>
-          <div className="flex justify-between"><span className="text-slate-500">Terjawab</span><span className="font-semibold text-slate-800">{summary.answeredCount} / {summary.totalQuestions}</span></div>
+          <div className="flex justify-between"><span className="text-slate-500">Soal Lengkap</span><span className="font-semibold text-slate-800">{summary.answeredCount} / {summary.totalQuestions}</span></div>
+          <div className="flex justify-between"><span className="text-slate-500">Pelanggaran Fokus</span><span className="font-semibold text-slate-800">{safeNum(summary.violationCount, 0)}x</span></div>
           <div className="flex justify-between"><span className="text-slate-500">Status</span><span className="font-semibold text-emerald-700">{summary.scoreStatus}</span></div>
           <div className="flex justify-between"><span className="text-slate-500">Waktu</span><span className="font-semibold text-slate-800">{formatDateTimeID(summary.submittedAt)}</span></div>
         </div>
@@ -2052,6 +3358,7 @@ function StudentDoneView({ summary, onBack }) {
 
 function TeacherLoginView({ onSuccess, onBack }) {
   const [password, setPassword] = useState('');
+  const [showPwd, setShowPwd] = useState(false);
   const [error, setError] = useState('');
 
   const handleLogin = (e) => {
@@ -2090,14 +3397,23 @@ function TeacherLoginView({ onSuccess, onBack }) {
         <form onSubmit={handleLogin} className="space-y-3">
           <div>
             <label className="block text-sm font-semibold text-slate-700 mb-1">Kata Sandi</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Masukkan sandi guru / admin"
-              autoFocus
-              className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100"
-            />
+            <div className="relative">
+              <input
+                type={showPwd ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Masukkan sandi guru / admin"
+                autoFocus
+                className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 pr-24 text-sm focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPwd((v) => !v)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                {showPwd ? 'Sembunyikan' : 'Lihat'}
+              </button>
+            </div>
           </div>
           {error && <p className="text-xs font-medium text-red-600">{error}</p>}
           <button
@@ -2130,6 +3446,7 @@ function TeacherDashboardView({ role, packages, refreshPackages, onLogout }) {
 
   const tabs = [
     { id: 'rekap', label: 'Rekap Nilai' },
+    { id: 'proctor', label: 'Pengawasan Langsung' },
     { id: 'bank', label: 'Paket & Bank Soal' },
     { id: 'ctt', label: 'Analisis Butir (CTT)' },
     { id: 'settings', label: 'Pengaturan & SQL' },
@@ -2141,7 +3458,7 @@ function TeacherDashboardView({ role, packages, refreshPackages, onLogout }) {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-base sm:text-lg font-bold text-slate-900">Portal Guru — {CONFIG.APP_TITLE}</h1>
+              <h1 className="text-base sm:text-lg font-bold text-slate-900">Portal Guru — {CONFIG.APP_TITLE} <span className="text-xs font-semibold text-blue-600">{APP_VERSION}</span></h1>
               <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold uppercase ${role === 'admin' ? 'bg-purple-100 text-purple-800' : 'bg-blue-100 text-blue-800'}`}>
                 {role === 'admin' ? 'Admin' : 'Guru'}
               </span>
@@ -2185,6 +3502,7 @@ function TeacherDashboardView({ role, packages, refreshPackages, onLogout }) {
         )}
 
         {tab === 'rekap' && <RekapTab role={role} packages={packages} />}
+        {tab === 'proctor' && <ProctorLiveTab packages={packages} />}
         {tab === 'bank' && <BankSoalTab role={role} packages={packages} refreshPackages={refreshPackages} />}
         {tab === 'ctt' && <AnalysisTab packages={packages} />}
         {tab === 'settings' && <SettingsTab role={role} />}
@@ -2205,6 +3523,9 @@ function RekapTab({ role, packages }) {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [detailRow, setDetailRow] = useState(null);
+  const [editScoreRow, setEditScoreRow] = useState(null);
+  const [manualScoreInput, setManualScoreInput] = useState('');
+  const [savingScore, setSavingScore] = useState(false);
   const [errMsg, setErrMsg] = useState('');
 
   const fetchResults = useCallback(async () => {
@@ -2416,6 +3737,7 @@ function RekapTab({ role, packages }) {
                     <th className="px-3 py-2.5">Kelas</th>
                     <th className="px-3 py-2.5">Tgl Lahir</th>
                     <th className="px-3 py-2.5">Waktu Selesai</th>
+                    <th className="px-3 py-2.5 text-right">Poin</th>
                     <th className="px-3 py-2.5 text-right">Nilai</th>
                     <th className="px-3 py-2.5 text-center">Pelanggaran</th>
                     <th className="px-3 py-2.5">Pengawasan</th>
@@ -2433,6 +3755,7 @@ function RekapTab({ role, packages }) {
                         <td className="px-3 py-2.5">{r.student_class}</td>
                         <td className="px-3 py-2.5 text-slate-600">{r.birth_date || '-'}</td>
                         <td className="px-3 py-2.5 text-slate-600">{formatDateTimeID(r.submitted_at)}</td>
+                        <td className="px-3 py-2.5 text-right text-slate-600">{safeNum(r.correct_count, 0).toFixed(2)}</td>
                         <td className="px-3 py-2.5 text-right font-bold text-slate-900">{safeNum(r.score, 0).toFixed(2)}</td>
                         <td className="px-3 py-2.5 text-center font-bold">{vCount}</td>
                         <td className="px-3 py-2.5">
@@ -2448,6 +3771,16 @@ function RekapTab({ role, packages }) {
                         </td>
                         <td className="px-3 py-2.5 text-slate-600">{r.score_status || 'Terkirim'}</td>
                         <td className="px-3 py-2.5 text-right space-x-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditScoreRow(r);
+                              setManualScoreInput(String(safeNum(r.score, 0)));
+                            }}
+                            className="font-semibold text-indigo-600 hover:underline"
+                          >
+                            Nilai
+                          </button>
                           <button
                             type="button"
                             onClick={() => setDetailRow(r)}
@@ -2493,18 +3826,76 @@ function RekapTab({ role, packages }) {
               </button>
             </div>
             <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
-              {Array.isArray(detailRow.proctor_logs) && detailRow.proctor_logs.length > 0 ? (
-                detailRow.proctor_logs.map((log, i) => (
-                  <div key={i} className="rounded-lg bg-white border border-slate-200 px-3 py-2">
-                    <span className="font-mono font-bold text-amber-700">[{log.time}]</span>{' '}
-                    <span className="text-slate-700">{log.reason}</span>
-                  </div>
-                ))
-              ) : (
-                <p className="text-emerald-700 font-medium text-center py-4">Tidak ada catatan pelanggaran pengawasan.</p>
-              )}
+              {(() => {
+                const logs = normalizeProctorLogs(detailRow.proctor_logs);
+                return logs.length > 0 ? (
+                  logs.map((log, i) => (
+                    <div key={i} className="rounded-lg bg-white border border-slate-200 px-3 py-2">
+                      <span className="font-mono font-bold text-amber-700">[{log.time}]</span>{' '}
+                      <span className="text-slate-700">{log.reason}</span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-emerald-700 font-medium text-center py-4">Tidak ada catatan pelanggaran pengawasan.</p>
+                );
+              })()}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal Koreksi Nilai Manual */}
+      {editScoreRow && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingScore(true);
+              try {
+                await db.updateResultScore(editScoreRow.id, manualScoreInput, 'Koreksi Manual');
+                setEditScoreRow(null);
+                fetchResults();
+              } catch (err) {
+                alert(err.message || 'Gagal memperbarui nilai.');
+              } finally {
+                setSavingScore(false);
+              }
+            }}
+            className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl space-y-3"
+          >
+            <h3 className="text-base font-bold text-slate-900">Koreksi Nilai Manual</h3>
+            <p className="text-xs text-slate-500">
+              {editScoreRow.student_name} • Kelas {editScoreRow.student_class} (Poin awal: {safeNum(editScoreRow.correct_count, 0).toFixed(2)})
+            </p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Nilai Baru (0 – 100)</label>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                value={manualScoreInput}
+                onChange={(e) => setManualScoreInput(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditScoreRow(null)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingScore}
+                className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {savingScore ? 'Menyimpan...' : 'Simpan Nilai'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
@@ -2522,6 +3913,234 @@ function StatCard({ label, value, tone = 'blue' }) {
     <div className={`rounded-2xl border p-4 ${tones[tone] || tones.blue}`}>
       <p className="text-xs font-semibold opacity-75">{label}</p>
       <p className="mt-1 text-2xl font-extrabold">{value}</p>
+    </div>
+  );
+}
+
+/* --- TAB BARU v2: PENGAWASAN LANGSUNG (MODE FOKUS JUJUR) --- */
+
+function ProctorLiveTab({ packages }) {
+  const [selectedPkg, setSelectedPkg] = useState('');
+  const [selectedClass, setSelectedClass] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState('ALL'); // ALL | flagged | auto | clean
+  const [results, setResults] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [lastUpdated, setLastUpdated] = useState(null);
+  const [detailRow, setDetailRow] = useState(null);
+
+  const fetchMonitor = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await db.listResults(selectedPkg);
+      setResults(data);
+      setLastUpdated(new Date());
+    } catch (err) {
+      console.error('Gagal memuat data pengawasan:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedPkg]);
+
+  useEffect(() => {
+    fetchMonitor();
+  }, [fetchMonitor]);
+
+  useEffect(() => {
+    if (!autoRefresh || !isSupabaseConfigured()) return;
+    const id = setInterval(fetchMonitor, CONFIG.AUTO_REFRESH_MS);
+    return () => clearInterval(id);
+  }, [autoRefresh, fetchMonitor]);
+
+  const classRows = useMemo(() => {
+    return results.filter((r) => selectedClass === 'ALL' || r.student_class === selectedClass);
+  }, [results, selectedClass]);
+
+  const filtered = useMemo(() => {
+    return classRows
+      .filter((r) => {
+        const vCount = safeNum(r.violation_count, 0);
+        const isAuto = String(r.proctor_status || '').includes('Auto');
+        if (statusFilter === 'flagged') return vCount > 0;
+        if (statusFilter === 'auto') return isAuto;
+        if (statusFilter === 'clean') return vCount === 0;
+        return true;
+      })
+      .sort((a, b) => {
+        const va = safeNum(a.violation_count, 0);
+        const vb = safeNum(b.violation_count, 0);
+        if (vb !== va) return vb - va;
+        return new Date(b.submitted_at || 0).getTime() - new Date(a.submitted_at || 0).getTime();
+      });
+  }, [classRows, statusFilter]);
+
+  const summary = useMemo(() => {
+    const total = classRows.length;
+    const clean = classRows.filter((r) => safeNum(r.violation_count, 0) === 0).length;
+    const autoDone = classRows.filter((r) => String(r.proctor_status || '').includes('Auto')).length;
+    const flagged = classRows.filter((r) => safeNum(r.violation_count, 0) > 0).length;
+    const totalEvents = classRows.reduce((acc, r) => acc + safeNum(r.violation_count, 0), 0);
+
+    const reasonCounts = {};
+    classRows.forEach((r) => {
+      normalizeProctorLogs(r.proctor_logs).forEach((l) => {
+        reasonCounts[l.reason] = (reasonCounts[l.reason] || 0) + 1;
+      });
+    });
+    const topReasons = Object.entries(reasonCounts).sort((a, b) => b[1] - a[1]);
+    return { total, clean, flagged, autoDone, totalEvents, topReasons };
+  }, [classRows]);
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          <select value={selectedPkg} onChange={(e) => setSelectedPkg(e.target.value)} className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm">
+            <option value="">Semua Paket Ujian</option>
+            {packages.map((p) => (
+              <option key={p.id} value={p.id}>{p.title}</option>
+            ))}
+          </select>
+          <select value={selectedClass} onChange={(e) => setSelectedClass(e.target.value)} className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm">
+            <option value="ALL">Semua Kelas</option>
+            {CONFIG.CLASSES.map((c) => (
+              <option key={c} value={c}>Kelas {c}</option>
+            ))}
+          </select>
+          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm">
+            <option value="ALL">Semua Status</option>
+            <option value="flagged">Ada Pelanggaran Saja</option>
+            <option value="auto">Auto-Selesai Saja</option>
+            <option value="clean">Aman (0 Pelanggaran)</option>
+          </select>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={fetchMonitor} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50">
+              {loading ? 'Memuat...' : 'Segarkan'}
+            </button>
+            {isSupabaseConfigured() && (
+              <button
+                type="button"
+                onClick={() => setAutoRefresh((v) => !v)}
+                className={`rounded-lg border px-3 py-1.5 font-semibold ${
+                  autoRefresh ? 'border-emerald-300 bg-emerald-50 text-emerald-800' : 'border-slate-300 bg-white text-slate-600'
+                }`}
+              >
+                Live 10 dtk: {autoRefresh ? 'ON' : 'OFF'}
+              </button>
+            )}
+            {lastUpdated && <span>Update: {lastUpdated.toLocaleTimeString('id-ID')}</span>}
+          </div>
+          <span className="text-[11px] text-slate-500">Diurutkan dari pelanggaran terbanyak agar mudah ditinjau guru.</span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        <StatCard label="Total Masuk" value={summary.total} tone="blue" />
+        <StatCard label="Aman (0x)" value={summary.clean} tone="emerald" />
+        <StatCard label="Perlu Cek" value={summary.flagged} tone="amber" />
+        <StatCard label="Auto-Selesai" value={summary.autoDone} tone="purple" />
+        <StatCard label="Total Kejadian" value={summary.totalEvents} tone="amber" />
+      </div>
+
+      {summary.topReasons.length > 0 && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 space-y-2">
+          <h3 className="text-xs font-bold uppercase tracking-wide text-amber-900">Ringkasan Bentuk Pelanggaran Terdeteksi</h3>
+          <div className="flex flex-wrap gap-2">
+            {summary.topReasons.map(([reason, count]) => (
+              <span key={reason} className="rounded-full border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-900">
+                {reason}: <strong>{count}x</strong>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {filtered.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+          Tidak ada data pengawasan yang cocok dengan filter ini.
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="bg-slate-50 text-slate-600 uppercase">
+                <tr>
+                  <th className="px-3 py-2.5">Siswa</th>
+                  <th className="px-3 py-2.5">Kelas</th>
+                  <th className="px-3 py-2.5">Status</th>
+                  <th className="px-3 py-2.5 text-center">Jumlah</th>
+                  <th className="px-3 py-2.5">Bentuk Pelanggaran</th>
+                  <th className="px-3 py-2.5">Waktu Masuk</th>
+                  <th className="px-3 py-2.5 text-right">Detail</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map((r) => {
+                  const vCount = safeNum(r.violation_count, 0);
+                  const isAuto = String(r.proctor_status || '').includes('Auto');
+                  return (
+                    <tr key={r.id} className={isAuto ? 'bg-red-50/40' : vCount > 0 ? 'bg-amber-50/30' : ''}>
+                      <td className="px-3 py-2.5 font-semibold text-slate-900">{r.student_name}</td>
+                      <td className="px-3 py-2.5">{r.student_class}</td>
+                      <td className="px-3 py-2.5">
+                        <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                          vCount === 0
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : isAuto
+                              ? 'bg-red-100 text-red-800'
+                              : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {r.proctor_status || 'Aman'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5 text-center font-bold">{vCount}x</td>
+                      <td className="px-3 py-2.5 text-slate-700 max-w-xs">{formatViolationSummaryText(r.proctor_logs)}</td>
+                      <td className="px-3 py-2.5 text-slate-500">{formatDateTimeID(r.submitted_at)}</td>
+                      <td className="px-3 py-2.5 text-right">
+                        <button type="button" onClick={() => setDetailRow(r)} className="font-semibold text-blue-600 hover:underline">
+                          Lihat Log
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {detailRow && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl space-y-3">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">{detailRow.student_name}</h3>
+                <p className="text-xs text-slate-500">Kelas {detailRow.student_class} • Nilai {safeNum(detailRow.score, 0).toFixed(2)}</p>
+              </div>
+              <button type="button" onClick={() => setDetailRow(null)} className="text-slate-400 hover:text-slate-700 font-bold">✕</button>
+            </div>
+            <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+              {(() => {
+                const logs = normalizeProctorLogs(detailRow.proctor_logs);
+                return logs.length > 0 ? (
+                  logs.map((log, i) => (
+                    <div key={i} className="rounded-lg bg-white border border-slate-200 px-3 py-2">
+                      <span className="font-mono font-bold text-amber-700">[{log.time}]</span>{' '}
+                      <span className="text-slate-700">{log.reason}</span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-emerald-700 font-medium text-center py-4">Tidak ada catatan pelanggaran.</p>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2600,9 +4219,18 @@ function BankSoalTab({ role, packages, refreshPackages }) {
       question_text: '',
       question_image: '',
       options: ['', '', '', ''],
+      statements: [{ id: 's1', text: '', answer: 'B' }],
+      pairs: [
+        { id: 'p1', left: '', right: '' },
+        { id: 'p2', left: '', right: '' },
+      ],
+      distractors: [],
       correct_answer: 'A',
       correct_answers: [],
       explanation: '',
+      score_mode: 'auto',
+      max_score: 1,
+      partial_scoring: true,
     });
   };
 
@@ -2739,65 +4367,104 @@ function BankSoalTab({ role, packages, refreshPackages }) {
               </div>
             ) : (
               <div className="space-y-3">
-                {questions.map((q, idx) => (
-                  <div key={q.id} className="rounded-xl border border-slate-200 p-3.5 hover:border-slate-300 transition space-y-2">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="inline-flex h-6 min-w-[1.5rem] items-center justify-center rounded bg-slate-900 px-1.5 text-xs font-bold text-white">
-                          {idx + 1}
-                        </span>
-                        <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${q.question_type === 'pg_kompleks' ? 'bg-purple-100 text-purple-800' : 'bg-sky-100 text-sky-800'}`}>
-                          {q.question_type === 'pg_kompleks' ? 'PG Kompleks' : 'PG'}
-                        </span>
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-                          {q.options.length} opsi
-                        </span>
-                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
-                          Kunci: {q.question_type === 'pg_kompleks' ? (q.correct_answers.join(', ') || '-') : (q.correct_answer || '-')}
-                        </span>
-                        {(q.question_image || q.passage_image) && (
-                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                            Ada Gambar
+                {questions.map((q, idx) => {
+                  const meta = getQuestionTypeMeta(q.question_type);
+                  const isPG = q.question_type === 'pg' || q.question_type === 'pg_kompleks';
+                  const keyBadgeText =
+                    q.question_type === 'pg_kompleks'
+                      ? (q.correct_answers.join(', ') || '-')
+                      : q.question_type === 'benar_salah'
+                        ? (q.statements || []).map((s) => s.answer).join(',')
+                        : q.question_type === 'menjodohkan'
+                          ? `${(q.pairs || []).length} pasang`
+                          : (q.correct_answer || '-');
+                  return (
+                    <div key={q.id} className="rounded-xl border border-slate-200 p-3.5 hover:border-slate-300 transition space-y-2">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex h-6 min-w-[1.5rem] items-center justify-center rounded bg-slate-900 px-1.5 text-xs font-bold text-white">
+                            {idx + 1}
                           </span>
-                        )}
-                      </div>
-                      <div className="flex gap-2 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setEditingQ({ ...q })}
-                          className="font-semibold text-blue-600 hover:underline"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteQuestion(q.id)}
-                          className="font-semibold text-red-600 hover:underline"
-                        >
-                          Hapus
-                        </button>
-                      </div>
-                    </div>
-
-                    <p className="text-sm font-medium text-slate-900 line-clamp-2">{q.question_text}</p>
-                    <div className="flex flex-wrap gap-1.5 text-xs text-slate-600">
-                      {q.options.map((opt, oi) => {
-                        const lbl = toOptionLabel(oi);
-                        const isKey = q.question_type === 'pg_kompleks'
-                          ? q.correct_answers.includes(lbl)
-                          : q.correct_answer === lbl;
-                        return (
-                          <span
-                            key={oi}
-                            className={`rounded-md border px-2 py-0.5 ${isKey ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-800' : 'border-slate-200 bg-slate-50'}`}
+                          <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${meta.badge}`}>
+                            {meta.label}
+                          </span>
+                          <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                            {q.score_mode === 'manual' ? `Bobot ${q.max_score}` : 'Otomatis (1)'}
+                            {q.question_type !== 'pg' ? ` • ${q.partial_scoring !== false ? 'Parsial' : 'Benar Semua'}` : ''}
+                          </span>
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                            Kunci: {keyBadgeText}
+                          </span>
+                          {(q.question_image || q.passage_image) && (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                              Ada Gambar
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setEditingQ({ ...q })}
+                            className="font-semibold text-blue-600 hover:underline"
                           >
-                            {lbl}. {opt.length > 35 ? opt.slice(0, 35) + '…' : opt}
-                          </span>
-                        );
-                      })}
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteQuestion(q.id)}
+                            className="font-semibold text-red-600 hover:underline"
+                          >
+                            Hapus
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="text-sm font-medium text-slate-900 line-clamp-2">
+                        <RichText text={q.question_text} />
+                      </div>
+
+                      {isPG && (
+                        <div className="flex flex-wrap gap-1.5 text-xs text-slate-600">
+                          {q.options.map((opt, oi) => {
+                            const lbl = toOptionLabel(oi);
+                            const isKey = q.question_type === 'pg_kompleks'
+                              ? q.correct_answers.includes(lbl)
+                              : q.correct_answer === lbl;
+                            const cleanOpt = stripRichFormatting(opt);
+                            return (
+                              <span
+                                key={oi}
+                                className={`rounded-md border px-2 py-0.5 ${isKey ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-800' : 'border-slate-200 bg-slate-50'}`}
+                              >
+                                {lbl}. {cleanOpt.length > 35 ? cleanOpt.slice(0, 35) + '…' : cleanOpt}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {q.question_type === 'benar_salah' && (
+                        <div className="flex flex-wrap gap-1.5 text-xs">
+                          {(q.statements || []).map((s, si) => (
+                            <span key={s.id} className="rounded-md border border-amber-200 bg-amber-50/70 px-2 py-0.5 text-amber-900">
+                              {si + 1}. {stripRichFormatting(s.text).slice(0, 30)} ({s.answer})
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {q.question_type === 'menjodohkan' && (
+                        <div className="flex flex-wrap gap-1.5 text-xs">
+                          {(q.pairs || []).map((p) => (
+                            <span key={p.id} className="rounded-md border border-teal-200 bg-teal-50/70 px-2 py-0.5 text-teal-900">
+                              {stripRichFormatting(p.left).slice(0, 20)} → {stripRichFormatting(p.right).slice(0, 20)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>
@@ -2948,28 +4615,101 @@ function PackageEditorModal({ initial, onClose, onSaved }) {
 }
 
 function QuestionEditorModal({ initial, onClose, onSaved }) {
-  const [form, setForm] = useState(initial);
+  const [form, setForm] = useState(() => normalizeQuestion(initial));
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [activeLabel, setActiveLabel] = useState('');
+  const activeFieldRef = useRef(null);
 
   const isMultiple = form.question_type === 'pg_kompleks';
+
+  const registerField = (label, el, getVal, setVal) => {
+    setActiveLabel(label);
+    activeFieldRef.current = { el, getVal, setVal };
+  };
+
+  const applyAtCursor = (transform) => {
+    const field = activeFieldRef.current;
+    if (!field || !field.el) {
+      setErrorMsg('Klik salah satu kolom teks (Wacana, Pertanyaan, Opsi, atau Pembahasan) terlebih dahulu.');
+      return;
+    }
+    setErrorMsg('');
+    const el = field.el;
+    const current = String(field.getVal() ?? '');
+    const start = el.selectionStart ?? current.length;
+    const end = el.selectionEnd ?? current.length;
+    const { nextText, caretPos } = transform(current, start, end);
+    field.setVal(nextText);
+    requestAnimationFrame(() => {
+      el.focus();
+      if (typeof el.setSelectionRange === 'function') {
+        el.setSelectionRange(caretPos, caretPos);
+      }
+    });
+  };
+
+  const handleWrap = (prefix, suffix, placeholder) =>
+    applyAtCursor((current, start, end) => {
+      const selected = current.slice(start, end) || placeholder;
+      const inserted = `${prefix}${selected}${suffix}`;
+      return {
+        nextText: current.slice(0, start) + inserted + current.slice(end),
+        caretPos: start + inserted.length,
+      };
+    });
+
+  const handleInsert = (snippet) =>
+    applyAtCursor((current, start, end) => ({
+      nextText: current.slice(0, start) + snippet + current.slice(end),
+      caretPos: start + snippet.length,
+    }));
 
   const handleSave = async (e) => {
     e.preventDefault();
     setErrorMsg('');
+
     if (!form.question_text.trim()) {
       setErrorMsg('Teks pertanyaan wajib diisi.');
       return;
     }
-    const optErr = validateQuestionOptions({
-      options: form.options,
-      isMultiple,
-      correctAnswer: form.correct_answer,
-      correctAnswers: form.correct_answers,
-    });
-    if (optErr) {
-      setErrorMsg(optErr);
+
+    if (form.score_mode === 'manual' && safeNum(form.max_score, 0) < 0.5) {
+      setErrorMsg('Bobot manual minimal adalah 0.5 poin.');
       return;
+    }
+
+    if (form.question_type === 'pg' || form.question_type === 'pg_kompleks') {
+      const optErr = validateQuestionOptions({
+        options: form.options,
+        isMultiple,
+        correctAnswer: form.correct_answer,
+        correctAnswers: form.correct_answers,
+      });
+      if (optErr) {
+        setErrorMsg(optErr);
+        return;
+      }
+    } else if (form.question_type === 'benar_salah') {
+      if (!form.statements.length) {
+        setErrorMsg('Minimal harus ada 1 pernyataan Benar-Salah.');
+        return;
+      }
+      const emptyIdx = form.statements.findIndex((s) => !String(s.text || '').trim());
+      if (emptyIdx !== -1) {
+        setErrorMsg(`Pernyataan #${emptyIdx + 1} masih kosong.`);
+        return;
+      }
+    } else if (form.question_type === 'menjodohkan') {
+      if (form.pairs.length < 2) {
+        setErrorMsg('Minimal harus ada 2 pasangan menjodohkan.');
+        return;
+      }
+      const badIdx = form.pairs.findIndex((p) => !String(p.left || '').trim() || !String(p.right || '').trim());
+      if (badIdx !== -1) {
+        setErrorMsg(`Pasangan #${badIdx + 1} (kiri/kanan) masih kosong.`);
+        return;
+      }
     }
 
     setSaving(true);
@@ -2980,6 +4720,13 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
         passage: form.passage.trim(),
         explanation: form.explanation.trim(),
         options: form.options.map((o) => String(o ?? '').trim()),
+        statements: form.statements.map((s) => ({ ...s, text: String(s.text ?? '').trim() })),
+        pairs: form.pairs.map((p) => ({
+          ...p,
+          left: String(p.left ?? '').trim(),
+          right: String(p.right ?? '').trim(),
+        })),
+        distractors: form.distractors.map((d) => String(d ?? '').trim()).filter(Boolean),
       });
       onSaved();
     } catch (err) {
@@ -2991,11 +4738,13 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-6 overflow-y-auto">
-      <form onSubmit={handleSave} className="my-auto w-full max-w-2xl rounded-2xl bg-white p-5 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
+      <form onSubmit={handleSave} className="my-auto w-full max-w-3xl rounded-2xl bg-white p-5 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between border-b border-slate-100 pb-3">
           <h3 className="text-base font-bold text-slate-900">Form Butir Soal</h3>
           <button type="button" onClick={onClose} className="font-bold text-slate-400 hover:text-slate-700">✕</button>
         </div>
+
+        <RichFormattingToolbar targetLabel={activeLabel} onWrap={handleWrap} onInsert={handleInsert} />
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
@@ -3008,13 +4757,17 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
                   ...prev,
                   question_type: nextType,
                   correct_answer: nextType === 'pg' ? (prev.correct_answer || prev.correct_answers?.[0] || 'A') : '',
-                  correct_answers: nextType === 'pg_kompleks' ? (prev.correct_answers?.length ? prev.correct_answers : (prev.correct_answer ? [prev.correct_answer] : [])) : [],
+                  correct_answers:
+                    nextType === 'pg_kompleks'
+                      ? (prev.correct_answers?.length ? prev.correct_answers : (prev.correct_answer ? [prev.correct_answer] : []))
+                      : [],
                 }));
               }}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
-              <option value="pg">Pilihan Ganda (1 jawaban benar)</option>
-              <option value="pg_kompleks">PG Kompleks (skor parsial, &gt;1 jawaban)</option>
+              {QUESTION_TYPES.map((t) => (
+                <option key={t.value} value={t.value}>{t.label}</option>
+              ))}
             </select>
           </div>
           <div>
@@ -3029,11 +4782,16 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
           </div>
         </div>
 
+        <ScoreSettingsPanel form={form} setForm={setForm} />
+
         <div>
           <label className="block text-xs font-semibold text-slate-700 mb-1">Wacana / Bacaan (Opsional)</label>
           <textarea
             rows={3}
             value={form.passage}
+            onFocus={(e) =>
+              registerField('Wacana', e.target, () => form.passage, (v) => setForm((p) => ({ ...p, passage: v })))
+            }
             onChange={(e) => setForm({ ...form, passage: e.target.value })}
             placeholder="Tempel teks bacaan atau stimulus soal di sini jika ada..."
             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
@@ -3052,10 +4810,24 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
           <textarea
             rows={3}
             value={form.question_text}
+            onFocus={(e) =>
+              registerField(
+                'Pertanyaan',
+                e.target,
+                () => form.question_text,
+                (v) => setForm((p) => ({ ...p, question_text: v }))
+              )
+            }
             onChange={(e) => setForm({ ...form, question_text: e.target.value })}
             placeholder="Tulis pertanyaan dengan jelas..."
             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
           />
+          {form.question_text && (
+            <div className="mt-1.5 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-700">
+              <span className="font-bold text-slate-400 mr-1.5 uppercase">Pratinjau:</span>
+              <RichText text={form.question_text} />
+            </div>
+          )}
         </div>
 
         <ImageUploadField
@@ -3066,15 +4838,33 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
         />
 
         <div className="rounded-xl border border-slate-200 p-3.5 bg-white">
-          <OptionsEditor
-            options={form.options}
-            isMultiple={isMultiple}
-            correctAnswer={form.correct_answer}
-            correctAnswers={form.correct_answers}
-            onChange={({ options, correctAnswer, correctAnswers }) =>
-              setForm((prev) => ({ ...prev, options, correctAnswer, correctAnswers }))
-            }
-          />
+          {(form.question_type === 'pg' || form.question_type === 'pg_kompleks') && (
+            <OptionsEditor
+              options={form.options}
+              isMultiple={isMultiple}
+              correctAnswer={form.correct_answer}
+              correctAnswers={form.correct_answers}
+              onFocusField={registerField}
+              onChange={({ options, correctAnswer, correctAnswers }) =>
+                setForm((prev) => ({ ...prev, options, correctAnswer, correctAnswers }))
+              }
+            />
+          )}
+          {form.question_type === 'benar_salah' && (
+            <TrueFalseEditor
+              statements={form.statements}
+              onChange={(statements) => setForm((prev) => ({ ...prev, statements }))}
+              onFocusField={registerField}
+            />
+          )}
+          {form.question_type === 'menjodohkan' && (
+            <MatchingEditor
+              pairs={form.pairs}
+              distractors={form.distractors}
+              onChange={({ pairs, distractors }) => setForm((prev) => ({ ...prev, pairs, distractors }))}
+              onFocusField={registerField}
+            />
+          )}
         </div>
 
         <div>
@@ -3082,6 +4872,14 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
           <textarea
             rows={2}
             value={form.explanation}
+            onFocus={(e) =>
+              registerField(
+                'Pembahasan',
+                e.target,
+                () => form.explanation,
+                (v) => setForm((p) => ({ ...p, explanation: v }))
+              )
+            }
             onChange={(e) => setForm({ ...form, explanation: e.target.value })}
             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
           />
@@ -3097,7 +4895,7 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
           <button type="button" onClick={onClose} className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700">
             Batal
           </button>
-          <button type="submit" disabled={saving} className="rounded-lg bg-blue-600 px-5 py-2 text-xs font-bold text-white hover:bg-blue-700">
+          <button type="submit" disabled={saving} className="rounded-lg bg-blue-600 px-5 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50">
             {saving ? 'Menyimpan...' : 'Simpan Soal'}
           </button>
         </div>
@@ -3188,7 +4986,7 @@ function CSVImportModal({ pkg, currentCount, onClose, onImported }) {
             rows={4}
             value={rawText}
             onChange={(e) => setRawText(e.target.value)}
-            placeholder="tipe,wacana,pertanyaan,opsi_a,opsi_b,opsi_c,opsi_d,kunci,pembahasan"
+            placeholder="tipe,wacana,pertanyaan,opsi_a,opsi_b,opsi_c,opsi_d,opsi_e,pengecoh,kunci,mode_skor,bobot,parsial,pembahasan"
             className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
           />
           <button
@@ -3225,22 +5023,42 @@ function CSVImportModal({ pkg, currentCount, onClose, onImported }) {
                       <th className="px-2 py-1.5">#</th>
                       <th className="px-2 py-1.5">Tipe</th>
                       <th className="px-2 py-1.5">Pertanyaan</th>
-                      <th className="px-2 py-1.5">Opsi</th>
+                      <th className="px-2 py-1.5">Item</th>
                       <th className="px-2 py-1.5">Kunci</th>
+                      <th className="px-2 py-1.5">Skor</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {parsed.questions.map((q, i) => (
-                      <tr key={q.id}>
-                        <td className="px-2 py-1.5">{i + 1}</td>
-                        <td className="px-2 py-1.5">{q.question_type === 'pg_kompleks' ? 'PGK' : 'PG'}</td>
-                        <td className="px-2 py-1.5 max-w-[260px] truncate">{q.question_text}</td>
-                        <td className="px-2 py-1.5">{q.options.length}</td>
-                        <td className="px-2 py-1.5 font-bold text-emerald-700">
-                          {q.question_type === 'pg_kompleks' ? q.correct_answers.join(',') : q.correct_answer}
-                        </td>
-                      </tr>
-                    ))}
+                    {parsed.questions.map((q, i) => {
+                      const meta = getQuestionTypeMeta(q.question_type);
+                      const itemCount =
+                        q.question_type === 'benar_salah'
+                          ? (q.statements || []).length
+                          : q.question_type === 'menjodohkan'
+                            ? (q.pairs || []).length
+                            : (q.options || []).length;
+                      const keyLabel =
+                        q.question_type === 'pg_kompleks'
+                          ? (q.correct_answers || []).join(',')
+                          : q.question_type === 'benar_salah'
+                            ? (q.statements || []).map((s) => s.answer).join(',')
+                            : q.question_type === 'menjodohkan'
+                              ? `${(q.pairs || []).length} pasang`
+                              : q.correct_answer;
+                      return (
+                        <tr key={q.id}>
+                          <td className="px-2 py-1.5">{i + 1}</td>
+                          <td className="px-2 py-1.5">{meta.short}</td>
+                          <td className="px-2 py-1.5 max-w-[230px] truncate">{stripRichFormatting(q.question_text)}</td>
+                          <td className="px-2 py-1.5">{itemCount}</td>
+                          <td className="px-2 py-1.5 font-bold text-emerald-700">{keyLabel}</td>
+                          <td className="px-2 py-1.5 text-[10px]">
+                            {q.score_mode === 'manual' ? `Bobot ${q.max_score}` : 'Otomatis'}
+                            {q.question_type !== 'pg' ? ` / ${q.partial_scoring !== false ? 'Parsial' : 'Semua'}` : ''}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -3325,16 +5143,28 @@ function AnalysisTab({ packages }) {
       else if (dVal >= 0.3) discLabel = 'Baik';
       else if (dVal >= 0.2) discLabel = 'Cukup';
 
-      const distractorCounts = q.options.map((_, oi) => {
-        const lbl = toOptionLabel(oi);
-        const cnt = filtered.filter((r) => {
-          const a = (r.answers || {})[q.id];
-          return Array.isArray(a) ? a.includes(lbl) : a === lbl;
-        }).length;
-        return { label: lbl, count: cnt, pct: n > 0 ? (cnt / n) * 100 : 0 };
-      });
+      const isPG = q.question_type === 'pg' || q.question_type === 'pg_kompleks';
+      const distractorCounts = isPG
+        ? q.options.map((_, oi) => {
+            const lbl = toOptionLabel(oi);
+            const cnt = filtered.filter((r) => {
+              const a = (r.answers || {})[q.id];
+              return Array.isArray(a) ? a.includes(lbl) : a === lbl;
+            }).length;
+            return { label: lbl, count: cnt, pct: n > 0 ? (cnt / n) * 100 : 0 };
+          })
+        : [];
 
-      return { id: q.id, num: idx + 1, type: q.question_type, text: q.question_text, pVal, dVal, diffLabel, discLabel, keys: q.question_type === 'pg_kompleks' ? q.correct_answers : [q.correct_answer], distractorCounts };
+      const keys =
+        q.question_type === 'pg_kompleks'
+          ? q.correct_answers
+          : q.question_type === 'pg'
+            ? [q.correct_answer]
+            : q.question_type === 'benar_salah'
+              ? (q.statements || []).map((s, si) => `${si + 1}:${s.answer}`)
+              : (q.pairs || []).map((p, pi) => `${pi + 1}:${stripRichFormatting(p.right)}`);
+
+      return { id: q.id, num: idx + 1, type: q.question_type, text: stripRichFormatting(q.question_text), pVal, dVal, diffLabel, discLabel, keys, distractorCounts };
     });
 
     return { n, items };
@@ -3378,7 +5208,7 @@ function AnalysisTab({ packages }) {
             <div key={it.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
-                  <p className="text-xs font-bold text-slate-500">Soal #{it.num} • {it.type === 'pg_kompleks' ? 'PG Kompleks' : 'PG'}</p>
+                  <p className="text-xs font-bold text-slate-500">Soal #{it.num} • {getQuestionTypeMeta(it.type).label}</p>
                   <p className="text-sm font-semibold text-slate-900 line-clamp-2">{it.text}</p>
                 </div>
                 <div className="flex flex-wrap gap-2 text-xs">
@@ -3390,20 +5220,26 @@ function AnalysisTab({ packages }) {
                   </span>
                 </div>
               </div>
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                {it.distractorCounts.map((dc) => {
-                  const isKey = it.keys.includes(dc.label);
-                  return (
-                    <div key={dc.label} className="flex items-center gap-2 text-xs">
-                      <span className={`w-6 font-bold ${isKey ? 'text-emerald-700' : 'text-slate-600'}`}>{dc.label}{isKey ? '*' : ''}</span>
-                      <div className="h-3 flex-1 overflow-hidden rounded-full bg-slate-100">
-                        <div className={`h-full ${isKey ? 'bg-emerald-500' : 'bg-slate-400'}`} style={{ width: `${Math.min(100, dc.pct)}%` }} />
+              {it.distractorCounts.length > 0 ? (
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {it.distractorCounts.map((dc) => {
+                    const isKey = it.keys.includes(dc.label);
+                    return (
+                      <div key={dc.label} className="flex items-center gap-2 text-xs">
+                        <span className={`w-6 font-bold ${isKey ? 'text-emerald-700' : 'text-slate-600'}`}>{dc.label}{isKey ? '*' : ''}</span>
+                        <div className="h-3 flex-1 overflow-hidden rounded-full bg-slate-100">
+                          <div className={`h-full ${isKey ? 'bg-emerald-500' : 'bg-slate-400'}`} style={{ width: `${Math.min(100, dc.pct)}%` }} />
+                        </div>
+                        <span className="w-20 text-right text-slate-600">{dc.count} ({dc.pct.toFixed(0)}%)</span>
                       </div>
-                      <span className="w-20 text-right text-slate-600">{dc.count} ({dc.pct.toFixed(0)}%)</span>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600">
+                  Kunci ringkas: <strong className="text-emerald-700">{it.keys.join(' | ')}</strong>
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -3461,6 +5297,7 @@ function SettingsTab({ role }) {
           <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1">
             <p className="font-bold text-slate-800">Koneksi Database</p>
             <p className="text-slate-600">Status: <strong>{isSupabaseConfigured() ? 'Supabase Terhubung' : 'Belum Dikonfigurasi (Mode Lokal)'}</strong></p>
+            <p className="text-slate-600">Versi Aplikasi: <strong>{APP_VERSION}</strong> (Zero-Migration — skema SQL v1 tetap kompatibel)</p>
             <p className="text-slate-600">Bucket Gambar: <code>{CONFIG.SUPABASE_BUCKET}</code></p>
             <button type="button" onClick={runHealthCheck} disabled={testing} className="mt-2 rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-700 disabled:opacity-50">
               {testing ? 'Menguji...' : 'Uji Koneksi Supabase'}
