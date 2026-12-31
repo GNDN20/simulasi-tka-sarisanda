@@ -1,10 +1,16 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 
 /* ============================================================================
- * SIMULASI TKA - SDN JOGOSARI I PANDAAN (VERSI 2.0 - SATU KESATUAN UTUH)
+ * SIMULASI TKA - SDN JOGOSARI I PANDAAN (VERSI 2.1 - SATU KESATUAN UTUH)
  * ----------------------------------------------------------------------------
  * File ini siap disalin/diunggah langsung ke: src/App.jsx (Vite + React)
- * Pembaruan Utama v2.0 (Zero-Migration — tanpa mengubah skema SQL Supabase):
+ * Pembaruan Utama v2.1 (Zero-Migration — tanpa mengubah skema SQL Supabase):
+ *  0. Unggah Gambar pada Pilihan Jawaban (PG & PG Kompleks): mendukung teks,
+ *     gambar saja, atau kombinasi teks + gambar, kompresi ringan (subfolder
+ *     opsi/), grid 2 kolom otomatis + tombol Perbesar di layar siswa, thumbnail
+ *     di Bank Soal & Analisis Butir, kolom CSV gambar_opsi_a..h, serta
+ *     perbaikan bug penyimpanan kunci jawaban di form edit soal.
+ * Pembaruan Utama v2.0 (Zero-Migration — tetap kompatibel penuh):
  *  1. 4 Tipe Soal Lengkap: Pilihan Ganda (PG, 2–8 opsi), PG Kompleks,
  *     Benar-Salah (multi pernyataan), dan Menjodohkan (+ pengecoh opsional).
  *  2. Editor Teks Kaya & Rumus Matematika Offline (Tanpa CDN Eksternal):
@@ -73,7 +79,7 @@ const QUESTION_TYPES = [
 const getQuestionTypeMeta = (type) =>
   QUESTION_TYPES.find((t) => t.value === type) || QUESTION_TYPES[0];
 
-const APP_VERSION = 'v2.0';
+const APP_VERSION = 'v2.1';
 
 const SUPABASE_SETUP_SQL = `-- Jalankan skrip ini satu kali di Supabase SQL Editor
 create table if not exists public.tka_packages (
@@ -141,7 +147,7 @@ create policy "tka_questions_all" on public.tka_questions for all using (true) w
 drop policy if exists "tka_results_all" on public.tka_results;
 create policy "tka_results_all" on public.tka_results for all using (true) with check (true);
 
--- Storage bucket untuk unggah gambar soal & wacana (maks. 1 MB setelah kompresi)
+-- Storage bucket untuk unggah gambar soal, wacana & pilihan jawaban (maks. 1 MB setelah kompresi)
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('tka-images', 'tka-images', true, 1048576, array['image/jpeg', 'image/png', 'image/webp'])
 on conflict (id) do update set
@@ -235,14 +241,15 @@ function remapMultipleKeysAfterRemove(keys, removedIndex) {
     .sort();
 }
 
-function validateQuestionOptions({ options, isMultiple, correctAnswer, correctAnswers }) {
+function validateQuestionOptions({ options, optionImages = [], isMultiple, correctAnswer, correctAnswers }) {
   const cleanOptions = (Array.isArray(options) ? options : []).map((o) => String(o ?? '').trim());
+  const cleanImages = cleanOptions.map((_, i) => String(optionImages?.[i] ?? '').trim());
   if (cleanOptions.length < 2) {
     return 'Minimal harus terdapat 2 pilihan jawaban.';
   }
-  const emptyIndex = cleanOptions.findIndex((o) => o === '');
+  const emptyIndex = cleanOptions.findIndex((o, i) => o === '' && cleanImages[i] === '');
   if (emptyIndex !== -1) {
-    return `Pilihan ${toOptionLabel(emptyIndex)} masih kosong.`;
+    return `Pilihan ${toOptionLabel(emptyIndex)} masih kosong (isi teks atau unggah gambar).`;
   }
   if (isMultiple) {
     const validKeys = (Array.isArray(correctAnswers) ? correctAnswers : []).filter((k) => {
@@ -337,6 +344,18 @@ function normalizeQuestion(q, idx = 0) {
   const cleanOptions = optsList.map((o) =>
     typeof o === 'object' && o !== null ? String(o.text ?? o.label ?? '') : String(o ?? '')
   );
+  const extractedOptionImages = optsList.map((o) =>
+    typeof o === 'object' && o !== null ? String(o.image ?? o.image_url ?? '').trim() : ''
+  );
+  const rawOptImgs = isV2Wrapper
+    ? (Array.isArray(rawOpts.option_images) ? rawOpts.option_images : [])
+    : (Array.isArray(q?.option_images)
+        ? q.option_images
+        : (Array.isArray(q?.optionImages) ? q.optionImages : []));
+  const finalOptions = cleanOptions.length >= 2 ? cleanOptions : ['', '', '', ''];
+  const cleanOptionImages = finalOptions.map((_, oi) =>
+    String(rawOptImgs[oi] ?? extractedOptionImages[oi] ?? '').trim()
+  );
 
   const qType = normalizeQuestionType(q?.question_type ?? q?.type ?? (isV2Wrapper ? rawOpts.question_type : 'pg'));
   const isMultiple = qType === 'pg_kompleks';
@@ -399,7 +418,8 @@ function normalizeQuestion(q, idx = 0) {
     passage_image: String(q?.passage_image || ''),
     question_text: String(q?.question_text || q?.question || ''),
     question_image: String(q?.question_image || q?.image_url || ''),
-    options: cleanOptions.length >= 2 ? cleanOptions : ['', '', '', ''],
+    options: finalOptions,
+    option_images: cleanOptionImages,
     statements,
     pairs,
     distractors,
@@ -421,6 +441,7 @@ function serializeQuestionForDb(question, fallbackOrderIndex = 0) {
     __v: 2,
     question_type: clean.question_type,
     options: isPG ? clean.options : [],
+    option_images: isPG ? clean.option_images.map((u) => String(u ?? '').trim()) : [],
     statements: clean.question_type === 'benar_salah' ? clean.statements : [],
     pairs: clean.question_type === 'menjodohkan' ? clean.pairs : [],
     distractors: clean.question_type === 'menjodohkan' ? clean.distractors.filter((d) => String(d).trim() !== '') : [],
@@ -820,7 +841,15 @@ function blobToDataUrl(blob) {
   });
 }
 
-async function uploadImageAsset(file) {
+async function uploadImageAsset(file, opts = {}) {
+  const {
+    maxWidth = 960,
+    quality = 0.78,
+    localMaxWidth = 760,
+    localQuality = 0.72,
+    folder = 'soal',
+  } = opts;
+
   if (!file || !file.type || !file.type.startsWith('image/')) {
     throw new Error('Pilih file gambar berformat JPG, PNG, atau WebP.');
   }
@@ -829,14 +858,15 @@ async function uploadImageAsset(file) {
   }
 
   if (!isSupabaseConfigured()) {
-    const blob = await compressImageToBlob(file, 760, 0.72);
+    const blob = await compressImageToBlob(file, localMaxWidth, localQuality);
     const dataUrl = await blobToDataUrl(blob);
     return { url: dataUrl, mode: 'local', sizeKb: Math.round(blob.size / 1024) };
   }
 
-  const blob = await compressImageToBlob(file, 960, 0.78);
+  const blob = await compressImageToBlob(file, maxWidth, quality);
   const bucket = CONFIG.SUPABASE_BUCKET;
-  const filePath = `soal/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
+  const safeFolder = String(folder || 'soal').replace(/[^a-z0-9_-]/gi, '') || 'soal';
+  const filePath = `${safeFolder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
   const endpoint = `${sbBaseUrl()}/storage/v1/object/${bucket}/${filePath}`;
   const res = await fetch(endpoint, {
     method: 'POST',
@@ -989,6 +1019,7 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
   const idxExp = findCol(['pembahasan', 'penjelasan', 'explanation']);
 
   const optionIndices = [];
+  const optionImageIndices = [];
   for (let i = 0; i < 8; i++) {
     const letter = toOptionLabel(i).toLowerCase();
     const col = findCol([
@@ -998,15 +1029,28 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
       `jwb_${letter}`, letter,
     ]);
     if (col !== -1) optionIndices.push({ index: i, col });
+
+    const imgCol = findCol([
+      `gambar_opsi_${letter}`, `gambar_opsi${letter}`,
+      `opsi_gambar_${letter}`, `gambar_pilihan_${letter}`,
+      `option_image_${letter}`, `img_opsi_${letter}`,
+      `img_${letter}`,
+    ]);
+    if (imgCol !== -1) optionImageIndices.push({ index: i, col: imgCol });
   }
 
-  if (idxQuestion === -1 || optionIndices.length < 2) {
+  const coveredOptionSlots = new Set([
+    ...optionIndices.map((o) => o.index),
+    ...optionImageIndices.map((o) => o.index),
+  ]);
+
+  if (idxQuestion === -1 || coveredOptionSlots.size < 2) {
     return {
       questions: [],
       skipped: [
         {
           rowNum: 1,
-          reason: 'Header wajib tidak ditemukan. Minimal harus ada kolom: pertanyaan, opsi_a, opsi_b, ...',
+          reason: 'Header wajib tidak ditemukan. Minimal harus ada kolom: pertanyaan, opsi_a, opsi_b, ... (atau gambar_opsi_a, gambar_opsi_b, ...)',
         },
       ],
     };
@@ -1036,6 +1080,11 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
     const rawPartial = getCell(idxPartial).toLowerCase();
     const partialScoring = !['tidak', 'no', 'false', '0', 'semua', 'exact', 'all'].includes(rawPartial);
 
+    const optTextByIdx = Array(8).fill('');
+    optionIndices.forEach((o) => { optTextByIdx[o.index] = getCell(o.col); });
+    const optImgByIdx = Array(8).fill('');
+    optionImageIndices.forEach((o) => { optImgByIdx[o.index] = getCell(o.col); });
+
     const rawOpts = optionIndices.map((o) => getCell(o.col));
     while (rawOpts.length > 0 && rawOpts[rawOpts.length - 1] === '') rawOpts.pop();
 
@@ -1049,6 +1098,7 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
       question_text: qText,
       question_image: getCell(idxQuestionImg),
       options: ['', '', '', ''],
+      option_images: ['', '', '', ''],
       statements: [{ id: 's1', text: '', answer: 'B' }],
       pairs: [
         { id: 'p1', left: '', right: '' },
@@ -1118,13 +1168,19 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
       continue;
     }
 
-    // PG & PG Kompleks
+    // PG & PG Kompleks (mendukung teks, gambar, atau keduanya)
     const isMultiple = qType === 'pg_kompleks';
-    if (rawOpts.length < 2) {
-      skipped.push({ rowNum, reason: 'Kurang dari 2 pilihan jawaban terisi.' });
+    let lastFilledIdx = -1;
+    for (let i = 0; i < 8; i++) {
+      if (optTextByIdx[i] !== '' || optImgByIdx[i] !== '') lastFilledIdx = i;
+    }
+    if (lastFilledIdx < 1) {
+      skipped.push({ rowNum, reason: 'Kurang dari 2 pilihan jawaban terisi (teks maupun gambar).' });
       continue;
     }
-    const gapIdx = rawOpts.findIndex((o) => o === '');
+    const finalTexts = optTextByIdx.slice(0, lastFilledIdx + 1);
+    const finalImgs = optImgByIdx.slice(0, lastFilledIdx + 1);
+    const gapIdx = finalTexts.findIndex((t, i) => t === '' && finalImgs[i] === '');
     if (gapIdx !== -1) {
       skipped.push({ rowNum, reason: `Pilihan ${toOptionLabel(gapIdx)} kosong di tengah urutan pilihan.` });
       continue;
@@ -1135,15 +1191,16 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
       skipped.push({ rowNum, reason: `Kunci jawaban "${rawKey || '(kosong)'}" tidak valid.` });
       continue;
     }
-    const invalidKey = parsedKeys.find((k) => toOptionIndex(k) >= rawOpts.length);
+    const invalidKey = parsedKeys.find((k) => toOptionIndex(k) >= finalTexts.length);
     if (invalidKey) {
       skipped.push({
         rowNum,
-        reason: `Kunci "${invalidKey}" tidak tersedia (hanya ada opsi A–${toOptionLabel(rawOpts.length - 1)}).`,
+        reason: `Kunci "${invalidKey}" tidak tersedia (hanya ada opsi A–${toOptionLabel(finalTexts.length - 1)}).`,
       });
       continue;
     }
-    baseObj.options = rawOpts;
+    baseObj.options = finalTexts;
+    baseObj.option_images = finalImgs;
     baseObj.correct_answer = isMultiple ? '' : parsedKeys[0];
     baseObj.correct_answers = isMultiple ? parsedKeys : [];
     questions.push(baseObj);
@@ -1176,14 +1233,15 @@ function downloadTemplateCSV() {
   const header = [
     'tipe', 'wacana', 'pertanyaan',
     'opsi_a', 'opsi_b', 'opsi_c', 'opsi_d', 'opsi_e',
+    'gambar_opsi_a', 'gambar_opsi_b', 'gambar_opsi_c', 'gambar_opsi_d',
     'pengecoh', 'kunci', 'mode_skor', 'bobot', 'parsial', 'pembahasan',
   ];
   const sampleRows = [
-    ['pg', 'Rina rajin membaca buku setiap pagi sebelum berangkat sekolah.\nBuku favoritnya adalah cerita rakyat Nusantara.', 'Kebiasaan baik yang dilakukan Rina pada teks adalah ...', 'Bermain gim', 'Membaca buku', 'Menonton TV', 'Tidur pagi', '', '', 'B', 'otomatis', '1', 'ya', 'Tertulis pada kalimat pertama wacana.'],
-    ['pg', '', 'Hasil dari $\\frac{3}{4} + \\frac{1}{2}$ adalah ...', '$\\frac{4}{6}$', '$\\frac{5}{4}$', '$1$', '$\\frac{3}{8}$', '', '', 'B', 'otomatis', '1', 'ya', 'Samakan penyebut menjadi 4: 3/4 + 2/4 = 5/4.'],
-    ['pg_kompleks', 'Air bersih sangat penting bagi kehidupan makhluk hidup.', 'Pilih **DUA** manfaat air bersih bagi tubuh manusia!', 'Membantu pencernaan', 'Menjaga suhu tubuh', 'Membuat tulang rapuh', 'Menyebabkan sakit perut', '', '', 'A,B', 'manual', '2', 'ya', 'Air bersih membantu pencernaan dan menjaga suhu tubuh.'],
-    ['benar_salah', 'Perhatikan sifat-sifat bangun datar berikut.', 'Tentukan **Benar** atau **Salah** untuk setiap pernyataan!', 'Persegi memiliki 4 sisi sama panjang', 'Segitiga memiliki 4 buah sudut', 'Lingkaran memiliki 3 sisi lengkung', '', '', '', 'B,S,S', 'manual', '3', 'ya', 'B = Benar, S = Salah.'],
-    ['menjodohkan', 'Jodohkan operasi hitung berikut dengan hasilnya!', 'Pasangkan soal di sebelah kiri dengan nilai yang tepat!', '$\\frac{1}{2} + \\frac{1}{2}$ => 1', '$2^{3}$ => 8', '$\\sqrt{16}$ => 4', '', '', '6;10', '', 'manual', '3', 'tidak', 'Format pasangan memakai tanda => dan pengecoh dipisah titik koma (;).'],
+    ['pg', 'Rina rajin membaca buku setiap pagi sebelum berangkat sekolah.\nBuku favoritnya adalah cerita rakyat Nusantara.', 'Kebiasaan baik yang dilakukan Rina pada teks adalah ...', 'Bermain gim', 'Membaca buku', 'Menonton TV', 'Tidur pagi', '', '', '', '', '', '', 'B', 'otomatis', '1', 'ya', 'Tertulis pada kalimat pertama wacana.'],
+    ['pg', '', 'Hasil dari $\\frac{3}{4} + \\frac{1}{2}$ adalah ...', '$\\frac{4}{6}$', '$\\frac{5}{4}$', '$1$', '$\\frac{3}{8}$', '', '', '', '', '', '', 'B', 'otomatis', '1', 'ya', 'Samakan penyebut menjadi 4: 3/4 + 2/4 = 5/4.'],
+    ['pg_kompleks', 'Air bersih sangat penting bagi kehidupan makhluk hidup.', 'Pilih **DUA** manfaat air bersih bagi tubuh manusia!', 'Membantu pencernaan', 'Menjaga suhu tubuh', 'Membuat tulang rapuh', 'Menyebabkan sakit perut', '', '', '', '', '', '', 'A,B', 'manual', '2', 'ya', 'Air bersih membantu pencernaan dan menjaga suhu tubuh.'],
+    ['benar_salah', 'Perhatikan sifat-sifat bangun datar berikut.', 'Tentukan **Benar** atau **Salah** untuk setiap pernyataan!', 'Persegi memiliki 4 sisi sama panjang', 'Segitiga memiliki 4 buah sudut', 'Lingkaran memiliki 3 sisi lengkung', '', '', '', '', '', '', '', 'B,S,S', 'manual', '3', 'ya', 'B = Benar, S = Salah.'],
+    ['menjodohkan', 'Jodohkan operasi hitung berikut dengan hasilnya!', 'Pasangkan soal di sebelah kiri dengan nilai yang tepat!', '$\\frac{1}{2} + \\frac{1}{2}$ => 1', '$2^{3}$ => 8', '$\\sqrt{16}$ => 4', '', '', '', '', '', '', '6;10', '', 'manual', '3', 'tidak', 'Format pasangan memakai tanda => dan pengecoh dipisah titik koma (;).'],
   ];
   const csv = '\uFEFF' + [header, ...sampleRows].map((r) => r.map(csvCell).join(',')).join('\r\n');
   downloadFile('template_soal_tka.csv', csv, 'text/csv;charset=utf-8;');
@@ -2222,23 +2280,102 @@ function ImageUploadField({ value, onChange, label = 'Gambar', helper = '' }) {
 
 function OptionsEditor({
   options = [],
+  optionImages = [],
   isMultiple = false,
   correctAnswer = '',
   correctAnswers = [],
   onChange,
+  onOptionImageChange = null,
+  onUploadingChange = null,
   minOptions = 2,
   maxOptions = 8,
   onFocusField = null,
 }) {
   const [warning, setWarning] = useState('');
+  const [uploadingMap, setUploadingMap] = useState({});
+  const [statusMap, setStatusMap] = useState({});
+  const [errorMap, setErrorMap] = useState({});
+
   const safeOptions = Array.isArray(options) ? options : [];
+  const safeImages = safeOptions.map((_, i) => String(optionImages?.[i] ?? ''));
   const normalizedMultiple = (Array.isArray(correctAnswers) ? correctAnswers : [])
     .map((k) => String(k || '').trim().toUpperCase())
     .filter((k) => /^[A-H]$/.test(k));
+  const anyUploading = Object.values(uploadingMap).some(Boolean);
+
+  useEffect(() => {
+    if (onUploadingChange) onUploadingChange(anyUploading);
+  }, [anyUploading, onUploadingChange]);
+
+  useEffect(() => () => {
+    if (onUploadingChange) onUploadingChange(false);
+  }, [onUploadingChange]);
 
   const handleTextChange = (index, value) => {
     const nextOptions = safeOptions.map((opt, i) => (i === index ? value : opt));
-    onChange({ options: nextOptions, correctAnswer, correctAnswers: normalizedMultiple });
+    onChange({
+      options: nextOptions,
+      optionImages: safeImages,
+      correctAnswer,
+      correctAnswers: normalizedMultiple,
+    });
+  };
+
+  const handleImageUpload = async (index, file) => {
+    if (!file) return;
+    setUploadingMap((prev) => ({ ...prev, [index]: true }));
+    setStatusMap((prev) => ({ ...prev, [index]: '' }));
+    setErrorMap((prev) => ({ ...prev, [index]: '' }));
+    try {
+      const result = await uploadImageAsset(file, {
+        maxWidth: 640,
+        quality: 0.74,
+        localMaxWidth: 480,
+        localQuality: 0.7,
+        folder: 'opsi',
+      });
+      if (onOptionImageChange) {
+        onOptionImageChange(index, result.url);
+      } else {
+        const nextImages = safeImages.map((img, i) => (i === index ? result.url : img));
+        onChange({
+          options: safeOptions,
+          optionImages: nextImages,
+          correctAnswer,
+          correctAnswers: normalizedMultiple,
+        });
+      }
+      setStatusMap((prev) => ({
+        ...prev,
+        [index]:
+          result.mode === 'supabase'
+            ? `Terunggah ke Supabase (${result.sizeKb} KB)`
+            : `Tersimpan lokal (${result.sizeKb} KB) — hubungkan Supabase agar siap untuk 200+ siswa`,
+      }));
+    } catch (err) {
+      setErrorMap((prev) => ({
+        ...prev,
+        [index]: err.message || 'Gagal mengunggah gambar pilihan.',
+      }));
+    } finally {
+      setUploadingMap((prev) => ({ ...prev, [index]: false }));
+    }
+  };
+
+  const handleRemoveImage = (index) => {
+    if (onOptionImageChange) {
+      onOptionImageChange(index, '');
+    } else {
+      const nextImages = safeImages.map((img, i) => (i === index ? '' : img));
+      onChange({
+        options: safeOptions,
+        optionImages: nextImages,
+        correctAnswer,
+        correctAnswers: normalizedMultiple,
+      });
+    }
+    setStatusMap((prev) => ({ ...prev, [index]: '' }));
+    setErrorMap((prev) => ({ ...prev, [index]: '' }));
   };
 
   const handleSelectKey = (label) => {
@@ -2248,39 +2385,63 @@ function OptionsEditor({
       const nextMultiple = exists
         ? normalizedMultiple.filter((k) => k !== label)
         : [...normalizedMultiple, label].sort();
-      onChange({ options: safeOptions, correctAnswer, correctAnswers: nextMultiple });
+      onChange({
+        options: safeOptions,
+        optionImages: safeImages,
+        correctAnswer,
+        correctAnswers: nextMultiple,
+      });
     } else {
-      onChange({ options: safeOptions, correctAnswer: label, correctAnswers: normalizedMultiple });
+      onChange({
+        options: safeOptions,
+        optionImages: safeImages,
+        correctAnswer: label,
+        correctAnswers: normalizedMultiple,
+      });
     }
   };
 
   const handleAddOption = () => {
-    if (safeOptions.length >= maxOptions) return;
+    if (safeOptions.length >= maxOptions || anyUploading) return;
     setWarning('');
     onChange({
       options: [...safeOptions, ''],
+      optionImages: [...safeImages, ''],
       correctAnswer,
       correctAnswers: normalizedMultiple,
     });
   };
 
   const handleRemoveOption = (index) => {
-    if (safeOptions.length <= minOptions) return;
+    if (safeOptions.length <= minOptions || anyUploading) return;
     const nextOptions = safeOptions.filter((_, i) => i !== index);
+    const nextImages = safeImages.filter((_, i) => i !== index);
+    setStatusMap({});
+    setErrorMap({});
     if (isMultiple) {
       const keyRemoved = normalizedMultiple.some((k) => toOptionIndex(k) === index);
       const nextMultiple = remapMultipleKeysAfterRemove(normalizedMultiple, index);
       setWarning(
         keyRemoved ? 'Pilihan yang dihapus adalah kunci jawaban. Periksa kembali kunci jawaban.' : ''
       );
-      onChange({ options: nextOptions, correctAnswer, correctAnswers: nextMultiple });
+      onChange({
+        options: nextOptions,
+        optionImages: nextImages,
+        correctAnswer,
+        correctAnswers: nextMultiple,
+      });
     } else {
       const keyRemoved = toOptionIndex(correctAnswer) === index;
       const nextSingle = remapKeyAfterRemove(correctAnswer, index);
       setWarning(
         keyRemoved ? 'Kunci jawaban sebelumnya ikut terhapus. Silakan pilih kunci jawaban baru.' : ''
       );
-      onChange({ options: nextOptions, correctAnswer: nextSingle, correctAnswers: normalizedMultiple });
+      onChange({
+        options: nextOptions,
+        optionImages: nextImages,
+        correctAnswer: nextSingle,
+        correctAnswers: normalizedMultiple,
+      });
     }
   };
 
@@ -2293,66 +2454,127 @@ function OptionsEditor({
           </label>
           <p className="text-xs text-slate-500">
             {isMultiple
-              ? 'Klik huruf di sebelah kiri untuk memilih satu atau lebih kunci jawaban benar.'
-              : 'Klik huruf di sebelah kiri untuk menandai satu kunci jawaban benar.'}
+              ? 'Klik huruf kiri untuk memilih satu/lebih kunci benar. Tiap opsi boleh teks, gambar, atau keduanya.'
+              : 'Klik huruf kiri untuk memilih satu kunci benar. Tiap opsi boleh teks, gambar, atau keduanya.'}
           </p>
         </div>
         <button
           type="button"
           onClick={handleAddOption}
-          disabled={safeOptions.length >= maxOptions}
+          disabled={safeOptions.length >= maxOptions || anyUploading}
           className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           + Tambah Pilihan
         </button>
       </div>
 
-      <div className="space-y-2">
+      <div className="space-y-2.5">
         {safeOptions.map((opt, idx) => {
           const label = toOptionLabel(idx);
+          const optImg = safeImages[idx];
+          const isUploading = Boolean(uploadingMap[idx]);
+          const rowStatus = statusMap[idx];
+          const rowError = errorMap[idx];
           const isKey = isMultiple
             ? normalizedMultiple.includes(label)
             : toOptionIndex(correctAnswer) === idx;
           return (
-            <div key={idx} className="flex items-center gap-2">
-              <button
-                type="button"
-                aria-pressed={isKey}
-                title={isKey ? 'Kunci jawaban aktif' : `Jadikan ${label} sebagai kunci`}
-                onClick={() => handleSelectKey(label)}
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border text-sm font-bold transition ${
-                  isKey
-                    ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
-                }`}
-              >
-                {label}
-              </button>
-              <input
-                type="text"
-                value={opt}
-                onFocus={(e) =>
-                  onFocusField &&
-                  onFocusField(
-                    `Pilihan ${label}`,
-                    e.target,
-                    () => safeOptions[idx] ?? '',
-                    (v) => handleTextChange(idx, v)
-                  )
-                }
-                onChange={(e) => handleTextChange(idx, e.target.value)}
-                placeholder={`Tulis teks pilihan ${label}`}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-              />
-              <button
-                type="button"
-                onClick={() => handleRemoveOption(idx)}
-                disabled={safeOptions.length <= minOptions}
-                title={safeOptions.length <= minOptions ? `Minimal ${minOptions} pilihan` : `Hapus pilihan ${label}`}
-                className="shrink-0 rounded-lg border border-red-200 bg-white px-2.5 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                Hapus
-              </button>
+            <div
+              key={idx}
+              className={`rounded-xl border p-2.5 space-y-2 transition ${
+                isKey ? 'border-emerald-300 bg-emerald-50/40' : 'border-slate-200 bg-slate-50/60'
+              }`}
+            >
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <button
+                  type="button"
+                  aria-pressed={isKey}
+                  title={isKey ? 'Kunci jawaban aktif' : `Jadikan ${label} sebagai kunci`}
+                  onClick={() => handleSelectKey(label)}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border text-sm font-bold transition ${
+                    isKey
+                      ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {label}
+                </button>
+                <input
+                  type="text"
+                  value={opt}
+                  onFocus={(e) =>
+                    onFocusField &&
+                    onFocusField(
+                      `Pilihan ${label}`,
+                      e.target,
+                      () => safeOptions[idx] ?? '',
+                      (v) => handleTextChange(idx, v)
+                    )
+                  }
+                  onChange={(e) => handleTextChange(idx, e.target.value)}
+                  placeholder={optImg ? `Keterangan teks pilihan ${label} (opsional)` : `Tulis teks pilihan ${label} atau unggah gambar`}
+                  className="min-w-[160px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <label
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold text-white transition whitespace-nowrap ${
+                      isUploading ? 'bg-slate-400 cursor-wait' : 'bg-blue-600 hover:bg-blue-700'
+                    }`}
+                  >
+                    <span>{isUploading ? 'Mengunggah...' : optImg ? 'Ganti Gambar' : '+ Gambar'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      disabled={isUploading}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        handleImageUpload(idx, file);
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveOption(idx)}
+                    disabled={safeOptions.length <= minOptions || anyUploading}
+                    title={
+                      anyUploading
+                        ? 'Tunggu proses unggah gambar selesai'
+                        : safeOptions.length <= minOptions
+                          ? `Minimal ${minOptions} pilihan`
+                          : `Hapus pilihan ${label}`
+                    }
+                    className="shrink-0 rounded-lg border border-red-200 bg-white px-2.5 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Hapus
+                  </button>
+                </div>
+              </div>
+
+              {(rowStatus || rowError || optImg) && (
+                <div className="sm:pl-11 space-y-1.5">
+                  {rowStatus && <p className="text-[11px] font-medium text-emerald-700">{rowStatus}</p>}
+                  {rowError && <p className="text-[11px] font-medium text-red-600">{rowError}</p>}
+                  {optImg && (
+                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-white p-2">
+                      <img
+                        src={optImg}
+                        alt={`Pratinjau pilihan ${label}`}
+                        className="max-h-28 w-auto max-w-[200px] rounded object-contain border border-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveImage(idx)}
+                        disabled={isUploading}
+                        className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100 disabled:opacity-50"
+                      >
+                        Hapus Gambar
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
@@ -2711,6 +2933,7 @@ function StudentExamView({ session, onFinish }) {
 
   const [violations, setViolations] = useState([]);
   const [warningPopup, setWarningPopup] = useState(null);
+  const [zoomImage, setZoomImage] = useState(null);
 
   const answersRef = useRef(answers);
   const violationsRef = useRef(violations);
@@ -2902,9 +3125,27 @@ function StudentExamView({ session, onFinish }) {
   const currentQ = questions[currentIndex];
   const qMeta = getQuestionTypeMeta(currentQ.question_type);
   const isMultiple = currentQ.question_type === 'pg_kompleks';
+  const isPG = currentQ.question_type === 'pg' || isMultiple;
   const isTrueFalse = currentQ.question_type === 'benar_salah';
   const isMatching = currentQ.question_type === 'menjodohkan';
   const currentAnswer = answers[currentQ.id];
+  const hasOptionImages =
+    isPG &&
+    Array.isArray(currentQ.option_images) &&
+    currentQ.option_images.some((u) => String(u || '').trim() !== '');
+
+  useEffect(() => {
+    setZoomImage(null);
+  }, [currentIndex]);
+
+  useEffect(() => {
+    if (!zoomImage) return undefined;
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setZoomImage(null);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [zoomImage]);
 
   const isAnswered = (qId) => {
     const qObj = questions.find((q) => q.id === qId);
@@ -3028,39 +3269,82 @@ function StudentExamView({ session, onFinish }) {
           </div>
 
           {/* Area Jawaban Dinamis: 4 Tipe Soal */}
-          <div className="space-y-2.5 flex-1">
-            {(currentQ.question_type === 'pg' || isMultiple) &&
+          <div className={isPG && hasOptionImages ? 'grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2 content-start' : 'space-y-2.5 flex-1'}>
+            {isPG &&
               currentQ.options.map((optText, idx) => {
                 const label = toOptionLabel(idx);
+                const optImg = String(currentQ.option_images?.[idx] ?? '').trim();
+                const hasText = String(optText ?? '').trim() !== '';
                 const selected = isMultiple
                   ? Array.isArray(currentAnswer) && currentAnswer.includes(label)
                   : currentAnswer === label;
+                const handleChoose = () => (isMultiple ? toggleMultiple(label) : selectSingle(label));
                 return (
-                  <button
+                  <div
                     key={idx}
-                    type="button"
-                    onClick={() => (isMultiple ? toggleMultiple(label) : selectSingle(label))}
-                    className={`flex w-full items-start gap-3 rounded-xl border p-3.5 text-left transition ${
+                    role={isMultiple ? 'checkbox' : 'radio'}
+                    aria-checked={selected}
+                    tabIndex={0}
+                    onClick={handleChoose}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleChoose();
+                      }
+                    }}
+                    className={`flex w-full cursor-pointer select-none ${
+                      hasOptionImages ? 'flex-col gap-2.5' : 'items-start gap-3'
+                    } rounded-xl border p-3.5 text-left transition focus:outline-none focus:ring-2 focus:ring-blue-500 ${
                       selected
                         ? 'border-blue-600 bg-blue-50 ring-1 ring-blue-600'
                         : 'border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50'
                     }`}
                   >
-                    <span
-                      className={`flex h-7 w-7 shrink-0 items-center justify-center border text-xs font-bold ${
-                        isMultiple ? 'rounded-md' : 'rounded-full'
-                      } ${
-                        selected
-                          ? 'border-blue-600 bg-blue-600 text-white'
-                          : 'border-slate-300 bg-white text-slate-700'
-                      }`}
-                    >
-                      {label}
-                    </span>
-                    <span className="pt-0.5 text-sm leading-relaxed text-slate-800">
-                      <RichText text={optText} />
-                    </span>
-                  </button>
+                    <div className="flex items-start gap-3 w-full">
+                      <span
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center border text-xs font-bold ${
+                          isMultiple ? 'rounded-md' : 'rounded-full'
+                        } ${
+                          selected
+                            ? 'border-blue-600 bg-blue-600 text-white'
+                            : 'border-slate-300 bg-white text-slate-700'
+                        }`}
+                      >
+                        {label}
+                      </span>
+                      {hasText && (
+                        <span className="pt-0.5 text-sm leading-relaxed text-slate-800 break-words min-w-0 flex-1">
+                          <RichText text={optText} />
+                        </span>
+                      )}
+                    </div>
+                    {optImg && (
+                      <div className="flex flex-col items-center gap-1.5 rounded-lg border border-slate-200 bg-white p-2 w-full">
+                        <img
+                          src={optImg}
+                          alt={`Gambar pilihan ${label}`}
+                          className="max-h-48 w-full rounded object-contain"
+                        />
+                        <div className="flex w-full justify-end">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setZoomImage({
+                                src: optImg,
+                                label: `Pilihan ${label}`,
+                                caption: hasText ? stripRichFormatting(optText) : '',
+                              });
+                            }}
+                            className="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700"
+                          >
+                            Perbesar
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 );
               })}
 
@@ -3276,6 +3560,42 @@ function StudentExamView({ session, onFinish }) {
               >
                 {submitting ? 'Mengirim...' : 'Ya, Kirim'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Perbesar Gambar Pilihan */}
+      {zoomImage && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/80 p-4"
+          onClick={() => setZoomImage(null)}
+        >
+          <div
+            className="w-full max-w-2xl rounded-2xl bg-white p-4 shadow-2xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-slate-900">{zoomImage.label}</p>
+                {zoomImage.caption && (
+                  <p className="text-xs text-slate-600 truncate">{zoomImage.caption}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomImage(null)}
+                className="shrink-0 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                Tutup
+              </button>
+            </div>
+            <div className="flex justify-center rounded-xl border border-slate-200 bg-slate-50 p-2 max-h-[75vh] overflow-auto">
+              <img
+                src={zoomImage.src}
+                alt={zoomImage.label}
+                className="max-h-[70vh] w-auto object-contain rounded"
+              />
             </div>
           </div>
         </div>
@@ -4219,6 +4539,7 @@ function BankSoalTab({ role, packages, refreshPackages }) {
       question_text: '',
       question_image: '',
       options: ['', '', '', ''],
+      option_images: ['', '', '', ''],
       statements: [{ id: 's1', text: '', answer: 'B' }],
       pairs: [
         { id: 'p1', left: '', right: '' },
@@ -4370,6 +4691,7 @@ function BankSoalTab({ role, packages, refreshPackages }) {
                 {questions.map((q, idx) => {
                   const meta = getQuestionTypeMeta(q.question_type);
                   const isPG = q.question_type === 'pg' || q.question_type === 'pg_kompleks';
+                  const hasOptImg = isPG && Array.isArray(q.option_images) && q.option_images.some((u) => String(u || '').trim() !== '');
                   const keyBadgeText =
                     q.question_type === 'pg_kompleks'
                       ? (q.correct_answers.join(', ') || '-')
@@ -4395,9 +4717,9 @@ function BankSoalTab({ role, packages, refreshPackages }) {
                           <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
                             Kunci: {keyBadgeText}
                           </span>
-                          {(q.question_image || q.passage_image) && (
+                          {(q.question_image || q.passage_image || hasOptImg) && (
                             <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                              Ada Gambar
+                              {hasOptImg ? 'Gambar Opsi' : 'Ada Gambar'}
                             </span>
                           )}
                         </div>
@@ -4427,16 +4749,28 @@ function BankSoalTab({ role, packages, refreshPackages }) {
                         <div className="flex flex-wrap gap-1.5 text-xs text-slate-600">
                           {q.options.map((opt, oi) => {
                             const lbl = toOptionLabel(oi);
+                            const optImg = String(q.option_images?.[oi] ?? '').trim();
                             const isKey = q.question_type === 'pg_kompleks'
                               ? q.correct_answers.includes(lbl)
                               : q.correct_answer === lbl;
                             const cleanOpt = stripRichFormatting(opt);
+                            const displayTxt = cleanOpt
+                              ? (cleanOpt.length > 35 ? cleanOpt.slice(0, 35) + '…' : cleanOpt)
+                              : (optImg ? '(Gambar)' : '');
                             return (
                               <span
                                 key={oi}
-                                className={`rounded-md border px-2 py-0.5 ${isKey ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-800' : 'border-slate-200 bg-slate-50'}`}
+                                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 ${isKey ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-800' : 'border-slate-200 bg-slate-50'}`}
                               >
-                                {lbl}. {cleanOpt.length > 35 ? cleanOpt.slice(0, 35) + '…' : cleanOpt}
+                                <span>{lbl}.</span>
+                                {optImg && (
+                                  <img
+                                    src={optImg}
+                                    alt={`Opsi ${lbl}`}
+                                    className="h-5 w-5 rounded object-cover border border-slate-200 bg-white shrink-0"
+                                  />
+                                )}
+                                <span>{displayTxt}</span>
                               </span>
                             );
                           })}
@@ -4617,6 +4951,7 @@ function PackageEditorModal({ initial, onClose, onSaved }) {
 function QuestionEditorModal({ initial, onClose, onSaved }) {
   const [form, setForm] = useState(() => normalizeQuestion(initial));
   const [saving, setSaving] = useState(false);
+  const [optUploading, setOptUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [activeLabel, setActiveLabel] = useState('');
   const activeFieldRef = useRef(null);
@@ -4679,9 +5014,15 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
       return;
     }
 
+    if (optUploading) {
+      setErrorMsg('Tunggu proses unggah gambar pilihan selesai terlebih dahulu.');
+      return;
+    }
+
     if (form.question_type === 'pg' || form.question_type === 'pg_kompleks') {
       const optErr = validateQuestionOptions({
         options: form.options,
+        optionImages: form.option_images,
         isMultiple,
         correctAnswer: form.correct_answer,
         correctAnswers: form.correct_answers,
@@ -4720,6 +5061,7 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
         passage: form.passage.trim(),
         explanation: form.explanation.trim(),
         options: form.options.map((o) => String(o ?? '').trim()),
+        option_images: form.options.map((_, i) => String(form.option_images?.[i] ?? '').trim()),
         statements: form.statements.map((s) => ({ ...s, text: String(s.text ?? '').trim() })),
         pairs: form.pairs.map((p) => ({
           ...p,
@@ -4841,12 +5183,27 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
           {(form.question_type === 'pg' || form.question_type === 'pg_kompleks') && (
             <OptionsEditor
               options={form.options}
+              optionImages={form.option_images}
               isMultiple={isMultiple}
               correctAnswer={form.correct_answer}
               correctAnswers={form.correct_answers}
               onFocusField={registerField}
-              onChange={({ options, correctAnswer, correctAnswers }) =>
-                setForm((prev) => ({ ...prev, options, correctAnswer, correctAnswers }))
+              onUploadingChange={setOptUploading}
+              onChange={({ options, optionImages, correctAnswer, correctAnswers }) =>
+                setForm((prev) => ({
+                  ...prev,
+                  options,
+                  option_images: Array.isArray(optionImages) ? optionImages : prev.option_images,
+                  correct_answer: correctAnswer,
+                  correct_answers: correctAnswers,
+                }))
+              }
+              onOptionImageChange={(idx, url) =>
+                setForm((prev) => {
+                  const nextImgs = prev.options.map((_, i) => String(prev.option_images?.[i] ?? ''));
+                  nextImgs[idx] = url;
+                  return { ...prev, option_images: nextImgs };
+                })
               }
             />
           )}
@@ -4895,8 +5252,8 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
           <button type="button" onClick={onClose} className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700">
             Batal
           </button>
-          <button type="submit" disabled={saving} className="rounded-lg bg-blue-600 px-5 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50">
-            {saving ? 'Menyimpan...' : 'Simpan Soal'}
+          <button type="submit" disabled={saving || optUploading} className="rounded-lg bg-blue-600 px-5 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50">
+            {optUploading ? 'Mengunggah gambar...' : saving ? 'Menyimpan...' : 'Simpan Soal'}
           </button>
         </div>
       </form>
@@ -4986,7 +5343,7 @@ function CSVImportModal({ pkg, currentCount, onClose, onImported }) {
             rows={4}
             value={rawText}
             onChange={(e) => setRawText(e.target.value)}
-            placeholder="tipe,wacana,pertanyaan,opsi_a,opsi_b,opsi_c,opsi_d,opsi_e,pengecoh,kunci,mode_skor,bobot,parsial,pembahasan"
+            placeholder="tipe,wacana,pertanyaan,opsi_a,opsi_b,opsi_c,opsi_d,opsi_e,gambar_opsi_a,gambar_opsi_b,gambar_opsi_c,gambar_opsi_d,pengecoh,kunci,mode_skor,bobot,parsial,pembahasan"
             className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
           />
           <button
@@ -5050,7 +5407,16 @@ function CSVImportModal({ pkg, currentCount, onClose, onImported }) {
                           <td className="px-2 py-1.5">{i + 1}</td>
                           <td className="px-2 py-1.5">{meta.short}</td>
                           <td className="px-2 py-1.5 max-w-[230px] truncate">{stripRichFormatting(q.question_text)}</td>
-                          <td className="px-2 py-1.5">{itemCount}</td>
+                          <td className="px-2 py-1.5 whitespace-nowrap">
+                            {itemCount}
+                            {(q.question_type === 'pg' || q.question_type === 'pg_kompleks') &&
+                              Array.isArray(q.option_images) &&
+                              q.option_images.filter((u) => String(u || '').trim() !== '').length > 0 && (
+                                <span className="ml-1 text-[10px] font-semibold text-amber-700">
+                                  (+{q.option_images.filter((u) => String(u || '').trim() !== '').length} gbr)
+                                </span>
+                              )}
+                          </td>
                           <td className="px-2 py-1.5 font-bold text-emerald-700">{keyLabel}</td>
                           <td className="px-2 py-1.5 text-[10px]">
                             {q.score_mode === 'manual' ? `Bobot ${q.max_score}` : 'Otomatis'}
@@ -5151,7 +5517,12 @@ function AnalysisTab({ packages }) {
               const a = (r.answers || {})[q.id];
               return Array.isArray(a) ? a.includes(lbl) : a === lbl;
             }).length;
-            return { label: lbl, count: cnt, pct: n > 0 ? (cnt / n) * 100 : 0 };
+            return {
+              label: lbl,
+              count: cnt,
+              pct: n > 0 ? (cnt / n) * 100 : 0,
+              imageUrl: String(q.option_images?.[oi] ?? '').trim(),
+            };
           })
         : [];
 
@@ -5226,7 +5597,14 @@ function AnalysisTab({ packages }) {
                     const isKey = it.keys.includes(dc.label);
                     return (
                       <div key={dc.label} className="flex items-center gap-2 text-xs">
-                        <span className={`w-6 font-bold ${isKey ? 'text-emerald-700' : 'text-slate-600'}`}>{dc.label}{isKey ? '*' : ''}</span>
+                        <span className={`w-6 shrink-0 font-bold ${isKey ? 'text-emerald-700' : 'text-slate-600'}`}>{dc.label}{isKey ? '*' : ''}</span>
+                        {dc.imageUrl && (
+                          <img
+                            src={dc.imageUrl}
+                            alt={`Opsi ${dc.label}`}
+                            className="h-5 w-5 rounded object-cover border border-slate-200 bg-white shrink-0"
+                          />
+                        )}
                         <div className="h-3 flex-1 overflow-hidden rounded-full bg-slate-100">
                           <div className={`h-full ${isKey ? 'bg-emerald-500' : 'bg-slate-400'}`} style={{ width: `${Math.min(100, dc.pct)}%` }} />
                         </div>
