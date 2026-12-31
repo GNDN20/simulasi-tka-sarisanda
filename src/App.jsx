@@ -1,9 +1,16 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 
 /* ============================================================================
- * SIMULASI TKA - SDN JOGOSARI I PANDAAN (VERSI 2.1 - SATU KESATUAN UTUH)
+ * SIMULASI TKA - SDN JOGOSARI I PANDAAN (VERSI 2.2 - SATU KESATUAN UTUH)
  * ----------------------------------------------------------------------------
  * File ini siap disalin/diunggah langsung ke: src/App.jsx (Vite + React)
+ * Pembaruan Utama v2.2 (Zero-Migration — tanpa mengubah skema SQL Supabase):
+ *  - Unggah Gambar pada Pernyataan / Pilihan Jawaban tipe Benar-Salah:
+ *    mendukung teks saja, gambar saja, atau kombinasi teks + gambar, kompresi
+ *    otomatis (subfolder opsi/), pratinjau + status/error per baris berbasis ID,
+ *    kunci tombol Simpan Soal saat mengunggah, tombol Perbesar (lightbox) di
+ *    layar siswa, thumbnail di Bank Soal & Analisis Butir, serta dukungan kolom
+ *    CSV gambar_opsi_a..h untuk soal Benar-Salah.
  * Pembaruan Utama v2.1 (Zero-Migration — tanpa mengubah skema SQL Supabase):
  *  0. Unggah Gambar pada Pilihan Jawaban (PG & PG Kompleks): mendukung teks,
  *     gambar saja, atau kombinasi teks + gambar, kompresi ringan (subfolder
@@ -79,7 +86,7 @@ const QUESTION_TYPES = [
 const getQuestionTypeMeta = (type) =>
   QUESTION_TYPES.find((t) => t.value === type) || QUESTION_TYPES[0];
 
-const APP_VERSION = 'v2.1';
+const APP_VERSION = 'v2.2';
 
 const SUPABASE_SETUP_SQL = `-- Jalankan skrip ini satu kali di Supabase SQL Editor
 create table if not exists public.tka_packages (
@@ -379,9 +386,10 @@ function normalizeQuestion(q, idx = 0) {
     ? rawStatements.map((s, si) => ({
         id: String(s?.id || `s${si + 1}`),
         text: String(s?.text ?? ''),
+        image: String(s?.image ?? s?.image_url ?? '').trim(),
         answer: String(s?.answer || 'B').toUpperCase() === 'S' ? 'S' : 'B',
       }))
-    : [{ id: 's1', text: '', answer: 'B' }];
+    : [{ id: 's1', text: '', image: '', answer: 'B' }];
 
   // Pairs & Distractors (Menjodohkan)
   const rawPairs = isV2Wrapper ? rawOpts.pairs : q?.pairs;
@@ -442,7 +450,14 @@ function serializeQuestionForDb(question, fallbackOrderIndex = 0) {
     question_type: clean.question_type,
     options: isPG ? clean.options : [],
     option_images: isPG ? clean.option_images.map((u) => String(u ?? '').trim()) : [],
-    statements: clean.question_type === 'benar_salah' ? clean.statements : [],
+    statements: clean.question_type === 'benar_salah'
+      ? clean.statements.map((s) => ({
+          id: String(s.id || 's1'),
+          text: String(s.text ?? '').trim(),
+          image: String(s.image ?? '').trim(),
+          answer: String(s.answer || 'B').toUpperCase() === 'S' ? 'S' : 'B',
+        }))
+      : [],
     pairs: clean.question_type === 'menjodohkan' ? clean.pairs : [],
     distractors: clean.question_type === 'menjodohkan' ? clean.distractors.filter((d) => String(d).trim() !== '') : [],
     score_mode: clean.score_mode,
@@ -1099,7 +1114,7 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
       question_image: getCell(idxQuestionImg),
       options: ['', '', '', ''],
       option_images: ['', '', '', ''],
-      statements: [{ id: 's1', text: '', answer: 'B' }],
+      statements: [{ id: 's1', text: '', image: '', answer: 'B' }],
       pairs: [
         { id: 'p1', left: '', right: '' },
         { id: 'p2', left: '', right: '' },
@@ -1114,9 +1129,17 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
     };
 
     if (qType === 'benar_salah') {
-      const stmtTexts = rawOpts.filter((o) => o !== '');
-      if (stmtTexts.length === 0) {
-        skipped.push({ rowNum, reason: 'Soal Benar-Salah memerlukan minimal 1 pernyataan di kolom opsi_a..opsi_h.' });
+      const stmtItems = [];
+      for (let i = 0; i < 8; i++) {
+        const text = optTextByIdx[i];
+        const image = optImgByIdx[i];
+        if (text !== '' || image !== '') stmtItems.push({ text, image });
+      }
+      if (stmtItems.length === 0) {
+        skipped.push({
+          rowNum,
+          reason: 'Soal Benar-Salah memerlukan minimal 1 pernyataan di kolom opsi_a..opsi_h atau gambar_opsi_a..gambar_opsi_h.',
+        });
         continue;
       }
       const keyTokens = getCell(idxKey)
@@ -1130,13 +1153,14 @@ function mapCSVRowsToQuestions(rawText, packageId, startOrderIndex = 0) {
               ? 'S'
               : ''
         );
-      if (keyTokens.length < stmtTexts.length || keyTokens.slice(0, stmtTexts.length).some((k) => !k)) {
-        skipped.push({ rowNum, reason: `Kunci B/S harus berisi ${stmtTexts.length} nilai (contoh: B,S,S).` });
+      if (keyTokens.length < stmtItems.length || keyTokens.slice(0, stmtItems.length).some((k) => !k)) {
+        skipped.push({ rowNum, reason: `Kunci B/S harus berisi ${stmtItems.length} nilai (contoh: B,S,S).` });
         continue;
       }
-      baseObj.statements = stmtTexts.map((text, idx) => ({
+      baseObj.statements = stmtItems.map((item, idx) => ({
         id: `s${idx + 1}`,
-        text,
+        text: item.text,
+        image: item.image,
         answer: keyTokens[idx],
       }));
       questions.push(baseObj);
@@ -1785,21 +1809,105 @@ function ScoreSettingsPanel({ form, setForm }) {
   );
 }
 
-function TrueFalseEditor({ statements = [], onChange, onFocusField = null }) {
-  const safeList = Array.isArray(statements) && statements.length > 0 ? statements : [{ id: 's1', text: '', answer: 'B' }];
+function TrueFalseEditor({
+  statements = [],
+  onChange,
+  onStatementImageChange = null,
+  onUploadingChange = null,
+  onFocusField = null,
+}) {
+  const [uploadingMap, setUploadingMap] = useState({});
+  const [statusMap, setStatusMap] = useState({});
+  const [errorMap, setErrorMap] = useState({});
+
+  const safeList =
+    Array.isArray(statements) && statements.length > 0
+      ? statements
+      : [{ id: 's1', text: '', image: '', answer: 'B' }];
+
+  const anyUploading = Object.values(uploadingMap).some(Boolean);
+
+  useEffect(() => {
+    if (onUploadingChange) onUploadingChange(anyUploading);
+  }, [anyUploading, onUploadingChange]);
+
+  useEffect(() => () => {
+    if (onUploadingChange) onUploadingChange(false);
+  }, [onUploadingChange]);
 
   const updateRow = (idx, patch) => {
     onChange(safeList.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
   };
 
+  const applyRowImage = (rowId, url) => {
+    if (onStatementImageChange) {
+      onStatementImageChange(rowId, url);
+    } else {
+      onChange(safeList.map((row) => (row.id === rowId ? { ...row, image: url } : row)));
+    }
+  };
+
+  const handleImageUpload = async (rowId, file) => {
+    if (!file) return;
+    setUploadingMap((prev) => ({ ...prev, [rowId]: true }));
+    setStatusMap((prev) => ({ ...prev, [rowId]: '' }));
+    setErrorMap((prev) => ({ ...prev, [rowId]: '' }));
+    try {
+      const result = await uploadImageAsset(file, {
+        maxWidth: 640,
+        quality: 0.74,
+        localMaxWidth: 480,
+        localQuality: 0.7,
+        folder: 'opsi',
+      });
+      applyRowImage(rowId, result.url);
+      setStatusMap((prev) => ({
+        ...prev,
+        [rowId]:
+          result.mode === 'supabase'
+            ? `Terunggah ke Supabase (${result.sizeKb} KB)`
+            : `Tersimpan lokal (${result.sizeKb} KB) — hubungkan Supabase agar siap untuk 200+ siswa`,
+      }));
+    } catch (err) {
+      setErrorMap((prev) => ({
+        ...prev,
+        [rowId]: err.message || 'Gagal mengunggah gambar pernyataan.',
+      }));
+    } finally {
+      setUploadingMap((prev) => ({ ...prev, [rowId]: false }));
+    }
+  };
+
+  const handleRemoveImage = (rowId) => {
+    applyRowImage(rowId, '');
+    setStatusMap((prev) => ({ ...prev, [rowId]: '' }));
+    setErrorMap((prev) => ({ ...prev, [rowId]: '' }));
+  };
+
   const addRow = () => {
-    if (safeList.length >= 10) return;
-    onChange([...safeList, { id: `s${Date.now()}_${safeList.length}`, text: '', answer: 'B' }]);
+    if (safeList.length >= 10 || anyUploading) return;
+    onChange([
+      ...safeList,
+      { id: `s${Date.now()}_${safeList.length}`, text: '', image: '', answer: 'B' },
+    ]);
   };
 
   const removeRow = (idx) => {
-    if (safeList.length <= 1) return;
+    if (safeList.length <= 1 || anyUploading) return;
+    const removedId = safeList[idx]?.id;
     onChange(safeList.filter((_, i) => i !== idx));
+    if (removedId) {
+      setStatusMap((prev) => {
+        const next = { ...prev };
+        delete next[removedId];
+        return next;
+      });
+      setErrorMap((prev) => {
+        const next = { ...prev };
+        delete next[removedId];
+        return next;
+      });
+    }
   };
 
   return (
@@ -1809,68 +1917,141 @@ function TrueFalseEditor({ statements = [], onChange, onFocusField = null }) {
           <label className="block text-sm font-semibold text-slate-700">
             Pernyataan Benar - Salah ({safeList.length}/10)
           </label>
-          <p className="text-xs text-slate-500">Tulis tiap pernyataan lalu tentukan kunci Benar (B) atau Salah (S).</p>
+          <p className="text-xs text-slate-500">
+            Tiap pernyataan boleh teks, gambar, atau keduanya, lalu pilih kunci Benar (B) atau Salah (S).
+          </p>
         </div>
         <button
           type="button"
           onClick={addRow}
-          disabled={safeList.length >= 10}
-          className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+          disabled={safeList.length >= 10 || anyUploading}
+          className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           + Tambah Pernyataan
         </button>
       </div>
 
-      <div className="space-y-2">
-        {safeList.map((s, idx) => (
-          <div key={s.id} className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-            <span className="text-xs font-bold text-slate-500 w-6 shrink-0">{idx + 1}.</span>
-            <input
-              type="text"
-              value={s.text}
-              onFocus={(e) =>
-                onFocusField &&
-                onFocusField(
-                  `Pernyataan #${idx + 1}`,
-                  e.target,
-                  () => safeList[idx]?.text ?? '',
-                  (v) => updateRow(idx, { text: v })
-                )
-              }
-              onChange={(e) => updateRow(idx, { text: e.target.value })}
-              placeholder={`Tulis pernyataan ke-${idx + 1}`}
-              className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
-            />
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => updateRow(idx, { answer: 'B' })}
-                className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold ${
-                  s.answer === 'B' ? 'border-emerald-600 bg-emerald-600 text-white' : 'border-slate-300 bg-white text-slate-600'
-                }`}
-              >
-                Benar
-              </button>
-              <button
-                type="button"
-                onClick={() => updateRow(idx, { answer: 'S' })}
-                className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold ${
-                  s.answer === 'S' ? 'border-rose-600 bg-rose-600 text-white' : 'border-slate-300 bg-white text-slate-600'
-                }`}
-              >
-                Salah
-              </button>
-              <button
-                type="button"
-                disabled={safeList.length <= 1}
-                onClick={() => removeRow(idx)}
-                className="rounded-lg border border-red-200 bg-white px-2 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
-              >
-                Hapus
-              </button>
+      <div className="space-y-2.5">
+        {safeList.map((s, idx) => {
+          const stmtImg = String(s.image || '').trim();
+          const isUploading = Boolean(uploadingMap[s.id]);
+          const rowStatus = statusMap[s.id];
+          const rowError = errorMap[s.id];
+
+          return (
+            <div
+              key={s.id}
+              className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-2"
+            >
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <span className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600">
+                  {idx + 1}.
+                </span>
+                <input
+                  type="text"
+                  value={s.text}
+                  onFocus={(e) =>
+                    onFocusField &&
+                    onFocusField(
+                      `Pernyataan #${idx + 1}`,
+                      e.target,
+                      () => safeList[idx]?.text ?? '',
+                      (v) => updateRow(idx, { text: v })
+                    )
+                  }
+                  onChange={(e) => updateRow(idx, { text: e.target.value })}
+                  placeholder={
+                    stmtImg
+                      ? `Keterangan teks pernyataan #${idx + 1} (opsional)`
+                      : `Tulis pernyataan ke-${idx + 1} atau unggah gambar`
+                  }
+                  className="min-w-[160px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <label
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-white transition whitespace-nowrap ${
+                      isUploading ? 'bg-slate-400 cursor-wait' : 'bg-blue-600 hover:bg-blue-700'
+                    }`}
+                  >
+                    <span>{isUploading ? 'Mengunggah...' : stmtImg ? 'Ganti Gambar' : '+ Gambar'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      disabled={isUploading}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        handleImageUpload(s.id, file);
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => updateRow(idx, { answer: 'B' })}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                      s.answer === 'B'
+                        ? 'border-emerald-600 bg-emerald-600 text-white'
+                        : 'border-slate-300 bg-white text-slate-600 hover:bg-emerald-50'
+                    }`}
+                  >
+                    Benar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateRow(idx, { answer: 'S' })}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                      s.answer === 'S'
+                        ? 'border-rose-600 bg-rose-600 text-white'
+                        : 'border-slate-300 bg-white text-slate-600 hover:bg-rose-50'
+                    }`}
+                  >
+                    Salah
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeList.length <= 1 || anyUploading}
+                    onClick={() => removeRow(idx)}
+                    title={
+                      anyUploading
+                        ? 'Tunggu proses unggah gambar selesai'
+                        : safeList.length <= 1
+                          ? 'Minimal 1 pernyataan'
+                          : `Hapus pernyataan ${idx + 1}`
+                    }
+                    className="rounded-lg border border-red-200 bg-white px-2 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Hapus
+                  </button>
+                </div>
+              </div>
+
+              {(rowStatus || rowError || stmtImg) && (
+                <div className="sm:pl-9 space-y-1.5">
+                  {rowStatus && <p className="text-[11px] font-medium text-emerald-700">{rowStatus}</p>}
+                  {rowError && <p className="text-[11px] font-medium text-red-600">{rowError}</p>}
+                  {stmtImg && (
+                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-white p-2">
+                      <img
+                        src={stmtImg}
+                        alt={`Pratinjau pernyataan ${idx + 1}`}
+                        className="max-h-28 w-auto max-w-[200px] rounded object-contain border border-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveImage(s.id)}
+                        disabled={isUploading}
+                        className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100 disabled:opacity-50"
+                      >
+                        Hapus Gambar
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
@@ -3359,48 +3540,84 @@ function StudentExamView({ session, onFinish }) {
                   </p>
                   {stmts.map((s, idx) => {
                     const picked = tfMap[s.id] || '';
+                    const stmtImg = String(s.image || '').trim();
+                    const hasText = String(s.text || '').trim() !== '';
                     return (
                       <div
                         key={s.id}
-                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5"
+                        className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-3.5"
                       >
-                        <div className="text-sm leading-relaxed text-slate-800">
-                          <strong className="mr-1.5 text-slate-500">{idx + 1}.</strong>
-                          <RichText text={s.text} />
-                        </div>
-                        <div className="flex shrink-0 gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setAnswers((prev) => ({
-                                ...prev,
-                                [currentQ.id]: { ...(prev[currentQ.id] || {}), [s.id]: 'B' },
-                              }))
-                            }
-                            className={`rounded-xl border px-4 py-2 text-xs font-bold transition ${
-                              picked === 'B'
-                                ? 'border-emerald-600 bg-emerald-600 text-white'
-                                : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-emerald-50'
-                            }`}
-                          >
-                            Benar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setAnswers((prev) => ({
-                                ...prev,
-                                [currentQ.id]: { ...(prev[currentQ.id] || {}), [s.id]: 'S' },
-                              }))
-                            }
-                            className={`rounded-xl border px-4 py-2 text-xs font-bold transition ${
-                              picked === 'S'
-                                ? 'border-rose-600 bg-rose-600 text-white'
-                                : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-rose-50'
-                            }`}
-                          >
-                            Salah
-                          </button>
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-2.5">
+                            <div className="flex items-start gap-1.5 text-sm leading-relaxed text-slate-800">
+                              <strong className="shrink-0 text-slate-500">{idx + 1}.</strong>
+                              {hasText ? (
+                                <span className="min-w-0 break-words">
+                                  <RichText text={s.text} />
+                                </span>
+                              ) : (
+                                <span className="text-xs italic text-slate-400">(Lihat gambar di bawah)</span>
+                              )}
+                            </div>
+                            {stmtImg && (
+                              <div className="flex max-w-md flex-col items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-2">
+                                <img
+                                  src={stmtImg}
+                                  alt={`Gambar pernyataan ${idx + 1}`}
+                                  className="max-h-48 w-full rounded bg-white object-contain"
+                                />
+                                <div className="flex w-full justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setZoomImage({
+                                        src: stmtImg,
+                                        label: `Pernyataan ${idx + 1}`,
+                                        caption: hasText ? stripRichFormatting(s.text) : '',
+                                      })
+                                    }
+                                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+                                  >
+                                    Perbesar
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 gap-2 sm:pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAnswers((prev) => ({
+                                  ...prev,
+                                  [currentQ.id]: { ...(prev[currentQ.id] || {}), [s.id]: 'B' },
+                                }))
+                              }
+                              className={`rounded-xl border px-4 py-2 text-xs font-bold transition ${
+                                picked === 'B'
+                                  ? 'border-emerald-600 bg-emerald-600 text-white'
+                                  : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-emerald-50'
+                              }`}
+                            >
+                              Benar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAnswers((prev) => ({
+                                  ...prev,
+                                  [currentQ.id]: { ...(prev[currentQ.id] || {}), [s.id]: 'S' },
+                                }))
+                              }
+                              className={`rounded-xl border px-4 py-2 text-xs font-bold transition ${
+                                picked === 'S'
+                                  ? 'border-rose-600 bg-rose-600 text-white'
+                                  : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-rose-50'
+                              }`}
+                            >
+                              Salah
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -4540,7 +4757,7 @@ function BankSoalTab({ role, packages, refreshPackages }) {
       question_image: '',
       options: ['', '', '', ''],
       option_images: ['', '', '', ''],
-      statements: [{ id: 's1', text: '', answer: 'B' }],
+      statements: [{ id: 's1', text: '', image: '', answer: 'B' }],
       pairs: [
         { id: 'p1', left: '', right: '' },
         { id: 'p2', left: '', right: '' },
@@ -4691,7 +4908,9 @@ function BankSoalTab({ role, packages, refreshPackages }) {
                 {questions.map((q, idx) => {
                   const meta = getQuestionTypeMeta(q.question_type);
                   const isPG = q.question_type === 'pg' || q.question_type === 'pg_kompleks';
-                  const hasOptImg = isPG && Array.isArray(q.option_images) && q.option_images.some((u) => String(u || '').trim() !== '');
+                  const hasPgOptImg = isPG && Array.isArray(q.option_images) && q.option_images.some((u) => String(u || '').trim() !== '');
+                  const hasStmtImg = q.question_type === 'benar_salah' && Array.isArray(q.statements) && q.statements.some((s) => String(s?.image || '').trim() !== '');
+                  const hasOptImg = hasPgOptImg || hasStmtImg;
                   const keyBadgeText =
                     q.question_type === 'pg_kompleks'
                       ? (q.correct_answers.join(', ') || '-')
@@ -4719,7 +4938,7 @@ function BankSoalTab({ role, packages, refreshPackages }) {
                           </span>
                           {(q.question_image || q.passage_image || hasOptImg) && (
                             <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                              {hasOptImg ? 'Gambar Opsi' : 'Ada Gambar'}
+                              {hasStmtImg ? 'Gambar Pernyataan' : hasPgOptImg ? 'Gambar Opsi' : 'Ada Gambar'}
                             </span>
                           )}
                         </div>
@@ -4779,11 +4998,29 @@ function BankSoalTab({ role, packages, refreshPackages }) {
 
                       {q.question_type === 'benar_salah' && (
                         <div className="flex flex-wrap gap-1.5 text-xs">
-                          {(q.statements || []).map((s, si) => (
-                            <span key={s.id} className="rounded-md border border-amber-200 bg-amber-50/70 px-2 py-0.5 text-amber-900">
-                              {si + 1}. {stripRichFormatting(s.text).slice(0, 30)} ({s.answer})
-                            </span>
-                          ))}
+                          {(q.statements || []).map((s, si) => {
+                            const sImg = String(s?.image || '').trim();
+                            const cleanTxt = stripRichFormatting(s.text);
+                            const displayTxt = cleanTxt
+                              ? (cleanTxt.length > 30 ? cleanTxt.slice(0, 30) + '…' : cleanTxt)
+                              : (sImg ? '(Gambar)' : '');
+                            return (
+                              <span
+                                key={s.id}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50/70 px-2 py-0.5 text-amber-900"
+                              >
+                                <span>{si + 1}.</span>
+                                {sImg && (
+                                  <img
+                                    src={sImg}
+                                    alt={`Pernyataan ${si + 1}`}
+                                    className="h-5 w-5 rounded object-cover border border-amber-200 bg-white shrink-0"
+                                  />
+                                )}
+                                <span>{displayTxt} ({s.answer})</span>
+                              </span>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -5036,9 +5273,11 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
         setErrorMsg('Minimal harus ada 1 pernyataan Benar-Salah.');
         return;
       }
-      const emptyIdx = form.statements.findIndex((s) => !String(s.text || '').trim());
+      const emptyIdx = form.statements.findIndex(
+        (s) => !String(s.text || '').trim() && !String(s.image || '').trim()
+      );
       if (emptyIdx !== -1) {
-        setErrorMsg(`Pernyataan #${emptyIdx + 1} masih kosong.`);
+        setErrorMsg(`Pernyataan #${emptyIdx + 1} belum diisi (wajib isi teks atau unggah gambar).`);
         return;
       }
     } else if (form.question_type === 'menjodohkan') {
@@ -5062,7 +5301,11 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
         explanation: form.explanation.trim(),
         options: form.options.map((o) => String(o ?? '').trim()),
         option_images: form.options.map((_, i) => String(form.option_images?.[i] ?? '').trim()),
-        statements: form.statements.map((s) => ({ ...s, text: String(s.text ?? '').trim() })),
+        statements: form.statements.map((s) => ({
+          ...s,
+          text: String(s.text ?? '').trim(),
+          image: String(s.image ?? '').trim(),
+        })),
         pairs: form.pairs.map((p) => ({
           ...p,
           left: String(p.left ?? '').trim(),
@@ -5093,6 +5336,7 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
             <label className="block text-xs font-semibold text-slate-700 mb-1">Tipe Soal</label>
             <select
               value={form.question_type}
+              disabled={optUploading}
               onChange={(e) => {
                 const nextType = e.target.value;
                 setForm((prev) => ({
@@ -5211,6 +5455,15 @@ function QuestionEditorModal({ initial, onClose, onSaved }) {
             <TrueFalseEditor
               statements={form.statements}
               onChange={(statements) => setForm((prev) => ({ ...prev, statements }))}
+              onUploadingChange={setOptUploading}
+              onStatementImageChange={(rowId, url) =>
+                setForm((prev) => ({
+                  ...prev,
+                  statements: prev.statements.map((row) =>
+                    row.id === rowId ? { ...row, image: url } : row
+                  ),
+                }))
+              }
               onFocusField={registerField}
             />
           )}
@@ -5402,6 +5655,12 @@ function CSVImportModal({ pkg, currentCount, onClose, onImported }) {
                             : q.question_type === 'menjodohkan'
                               ? `${(q.pairs || []).length} pasang`
                               : q.correct_answer;
+                      const imgCount =
+                        (q.question_type === 'pg' || q.question_type === 'pg_kompleks')
+                          ? (Array.isArray(q.option_images) ? q.option_images.filter((u) => String(u || '').trim() !== '').length : 0)
+                          : q.question_type === 'benar_salah'
+                            ? (Array.isArray(q.statements) ? q.statements.filter((s) => String(s?.image || '').trim() !== '').length : 0)
+                            : 0;
                       return (
                         <tr key={q.id}>
                           <td className="px-2 py-1.5">{i + 1}</td>
@@ -5409,13 +5668,11 @@ function CSVImportModal({ pkg, currentCount, onClose, onImported }) {
                           <td className="px-2 py-1.5 max-w-[230px] truncate">{stripRichFormatting(q.question_text)}</td>
                           <td className="px-2 py-1.5 whitespace-nowrap">
                             {itemCount}
-                            {(q.question_type === 'pg' || q.question_type === 'pg_kompleks') &&
-                              Array.isArray(q.option_images) &&
-                              q.option_images.filter((u) => String(u || '').trim() !== '').length > 0 && (
-                                <span className="ml-1 text-[10px] font-semibold text-amber-700">
-                                  (+{q.option_images.filter((u) => String(u || '').trim() !== '').length} gbr)
-                                </span>
-                              )}
+                            {imgCount > 0 && (
+                              <span className="ml-1 text-[10px] font-semibold text-amber-700">
+                                (+{imgCount} gbr)
+                              </span>
+                            )}
                           </td>
                           <td className="px-2 py-1.5 font-bold text-emerald-700">{keyLabel}</td>
                           <td className="px-2 py-1.5 text-[10px]">
@@ -5535,7 +5792,15 @@ function AnalysisTab({ packages }) {
               ? (q.statements || []).map((s, si) => `${si + 1}:${s.answer}`)
               : (q.pairs || []).map((p, pi) => `${pi + 1}:${stripRichFormatting(p.right)}`);
 
-      return { id: q.id, num: idx + 1, type: q.question_type, text: stripRichFormatting(q.question_text), pVal, dVal, diffLabel, discLabel, keys, distractorCounts };
+      const statementThumbs = q.question_type === 'benar_salah'
+        ? (q.statements || []).map((s, si) => ({
+            num: si + 1,
+            answer: s.answer,
+            image: String(s?.image || '').trim(),
+          }))
+        : [];
+
+      return { id: q.id, num: idx + 1, type: q.question_type, text: stripRichFormatting(q.question_text), pVal, dVal, diffLabel, discLabel, keys, distractorCounts, statementThumbs };
     });
 
     return { n, items };
@@ -5614,8 +5879,27 @@ function AnalysisTab({ packages }) {
                   })}
                 </div>
               ) : (
-                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600">
-                  Kunci ringkas: <strong className="text-emerald-700">{it.keys.join(' | ')}</strong>
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600 space-y-1.5">
+                  <div>Kunci ringkas: <strong className="text-emerald-700">{it.keys.join(' | ')}</strong></div>
+                  {it.statementThumbs?.some((st) => st.image) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {it.statementThumbs.map((st) => (
+                        <span
+                          key={st.num}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-amber-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                        >
+                          <span className="font-bold text-amber-800">{st.num}:{st.answer}</span>
+                          {st.image && (
+                            <img
+                              src={st.image}
+                              alt={`Pernyataan ${st.num}`}
+                              className="h-5 w-5 rounded object-cover border border-slate-200"
+                            />
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
